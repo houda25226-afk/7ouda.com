@@ -303,6 +303,8 @@ CASE_NET_AMOUNT_ERROR_MIN = 50.0
 def uploaded_file_hash(uploaded_file):
     if uploaded_file is None:
         return None
+    if getattr(uploaded_file, "is_live", False):
+        return uploaded_file.signature
     return hashlib.sha256(uploaded_file.getvalue()).hexdigest()
 
 
@@ -393,7 +395,7 @@ def _run_promises_pipeline(
     بترجع ``True`` لو تم الحفظ في الكاش، و``False`` لو اتعرضت من الكاش مباشرة.
     """
     init_promises_sales_filter()
-    _file_hash = hashlib.sha256(uploaded.getvalue()).hexdigest()
+    _file_hash = uploaded_file_hash(uploaded)
     _excl_token = _promises_exclusion_token()
     cached = st.session_state.get(result_key)
     if (
@@ -884,7 +886,7 @@ def page_promises():
         for key in result_keys:
             st.session_state.pop(key, None)
 
-    uploaded = st.file_uploader(
+    uploaded = uploader_input(
         f"📂 ارفع محفظة {company_label} (Excel أو CSV)",
         type=["xlsx", "xls", "csv"],
         key=upload_key,
@@ -4275,7 +4277,7 @@ def render_period_selector():
 
 
 def render_period_upload_and_classify(period_key: str, period_title: str):
-    uploaded_file = st.file_uploader(
+    uploaded_file = uploader_input(
         f"📂 ارفع ملف {period_title} (CSV أو Excel)",
         type=["csv", "xlsx", "xls"],
         key=f"upload_{period_key}",
@@ -4325,8 +4327,15 @@ def render_period_settings(period_key: str, period_title: str):
     render_period_upload_and_classify(period_key, period_title)
 
 
-@st.cache_data(show_spinner=False)
 def read_uploaded_dataframe(uploaded_file):
+    """ملف لايف من Odoo بيرجع الداتا مباشرة (من غير تحويل لإكسيل)، والباقي بالكاش المعتاد."""
+    if getattr(uploaded_file, "is_live", False):
+        return uploaded_file.df.copy()
+    return _read_uploaded_dataframe_cached(uploaded_file)
+
+
+@st.cache_data(show_spinner=False)
+def _read_uploaded_dataframe_cached(uploaded_file):
     """قراءة الملف مع كاش على محتوى البايتات — مش بيتعاد إلا لو محتوى الملف اتغير.
 
     Streamlit بيعمل rerun كامل مع أي أكشن، والدالة دي كانت بتتدعي مع كل rerun
@@ -5506,7 +5515,7 @@ def _render_aggregate_break_settings(period_key, period_title):
 def render_aggregate_tab(period_key, period_title):
     company = st.session_state["selected_company"]
     _render_aggregate_break_settings(period_key, period_title)
-    uploaded_file = st.file_uploader(
+    uploaded_file = uploader_input(
         f"📂 ارفع ملف {period_title} (CSV أو Excel)",
         type=["csv", "xlsx", "xls"],
         key=f"upload_{period_key}",
@@ -6004,7 +6013,7 @@ def page_neglect():
                         st.session_state["neglect_sub_states"].remove(state)
                         st.rerun()
 
-        uploaded = st.file_uploader(
+        uploaded = uploader_input(
             "📂 ارفع ملف المحفظة (Excel أو CSV) لفلترة الإهمال",
             type=["xlsx", "xls", "csv"],
             key="neglect_upload",
@@ -6022,7 +6031,7 @@ def page_neglect():
         st.info("💡 يطابق هذا الوضع تقرير إهمال قديمًا مع محفظة اليوم الحديثة لتحديد الحالات التي تمت متابعتها.")
         c1, c2 = st.columns(2)
         with c1:
-            new_portfolio = st.file_uploader(
+            new_portfolio = uploader_input(
                 "📂 ارفع محفظة اليوم الحديثة",
                 type=["xlsx", "xls", "csv"],
                 key="new_portfolio_up",
@@ -6030,7 +6039,7 @@ def page_neglect():
                 args=("new_portfolio_up", "neglect_followup_new", ("neglect_followup_result",)),
             )
         with c2:
-            old_neglect = st.file_uploader(
+            old_neglect = uploader_input(
                 "📂 ارفع تقرير الإهمال القديم",
                 type=["xlsx", "xls", "csv"],
                 key="old_neglect_up",
@@ -6048,7 +6057,7 @@ def page_neglect():
 
 def _run_neglect_pipeline(uploaded):
 
-    _file_hash = hashlib.sha256(uploaded.getvalue()).hexdigest()
+    _file_hash = uploaded_file_hash(uploaded)
     cached = st.session_state.get(NEGLECT_RESULT_KEY)
     if cached and cached.get("file_hash") == _file_hash:
         _show_neglect_results(cached["df"], cached)
@@ -6286,7 +6295,7 @@ def page_dashboard():
     cached = st.session_state.get("dashboard_result")
     current_source_hash = st.session_state.get(DASHBOARD_SOURCE_HASH_KEY)
 
-    dash_file = st.file_uploader(
+    dash_file = uploader_input(
         "📂 ارفع ملف النشاط المصنّف (بعد التصنيف) — CSV أو Excel",
         type=["csv", "xlsx", "xls"],
         key="dash_upload_v3",
@@ -6356,12 +6365,12 @@ def _render_dashboard_extra_uploaders():
         )
         c1, c2 = st.columns(2)
         with c1:
-            wallet_file = st.file_uploader(
+            wallet_file = uploader_input(
                 "📂 ارفع المحفظة الحديثة (Excel أو CSV)",
                 type=["csv", "xlsx", "xls"], key="dash_wallet_upload",
             )
         with c2:
-            payments_file = st.file_uploader(
+            payments_file = uploader_input(
                 "📂 ارفع ملف السداد (Excel أو CSV)",
                 type=["csv", "xlsx", "xls"], key="dash_payments_upload",
             )
@@ -8578,8 +8587,8 @@ def _build_last_payment_map(payments_df, debitor_col, date_col):
 
 def _run_schedule_stalled_pipeline(portfolio_file, payments_file):
     """محفظة حديثة + ملف السدادات → حالات جدولة منتظمة / متعثرة."""
-    portfolio_hash = hashlib.sha256(portfolio_file.getvalue()).hexdigest()
-    payments_hash = hashlib.sha256(payments_file.getvalue()).hexdigest()
+    portfolio_hash = uploaded_file_hash(portfolio_file)
+    payments_hash = uploaded_file_hash(payments_file)
     combined_hash = hashlib.sha256(f"{portfolio_hash}:{payments_hash}".encode()).hexdigest()
 
     cached = st.session_state.get(SCHEDULE_RESULT_KEY)
@@ -9003,7 +9012,7 @@ def page_schedule_stalled():
 
     c1, c2 = st.columns(2)
     with c1:
-        portfolio_file = st.file_uploader(
+        portfolio_file = uploader_input(
             "📂 ارفع المحفظة الحديثة (Excel أو CSV)",
             type=["xlsx", "xls", "csv"],
             key=portfolio_key,
@@ -9011,7 +9020,7 @@ def page_schedule_stalled():
             args=(portfolio_key, "schedule_portfolio", result_keys),
         )
     with c2:
-        payments_file = st.file_uploader(
+        payments_file = uploader_input(
             "📂 ارفع ملف السدادات (Excel أو CSV)",
             type=["xlsx", "xls", "csv"],
             key=payments_key,
@@ -9153,7 +9162,7 @@ def _detect_case_errors_for_row(sub_state, payment_amt, net_amt, original_amt=No
 
 
 def _run_case_errors_pipeline(uploaded):
-    file_hash = hashlib.sha256(uploaded.getvalue()).hexdigest()
+    file_hash = uploaded_file_hash(uploaded)
     cached = st.session_state.get(CASE_ERRORS_RESULT_KEY)
     if cached and cached.get("file_hash") == file_hash:
         return False
@@ -9533,7 +9542,7 @@ def page_case_errors():
     cache_scope = "case_errors_upload"
     result_keys = (CASE_ERRORS_RESULT_KEY,)
 
-    uploaded = st.file_uploader(
+    uploaded = uploader_input(
         "📂 ارفع المحفظة الحديثة (Excel أو CSV)",
         type=["xlsx", "xls", "csv"],
         key=upload_key,
@@ -10909,7 +10918,7 @@ def _page_distribution_new_collector():
 
     # ---------- 1) المحفظة ----------
     st.markdown("### 1️⃣ المحفظة الحديثة")
-    portfolio_file = st.file_uploader(
+    portfolio_file = uploader_input(
         "📂 ارفع محفظة حديثة (Excel أو CSV)",
         type=["xlsx", "xls", "csv"],
         key=NEW_COLLECTOR_PORTFOLIO_KEY,
@@ -11082,7 +11091,7 @@ def _page_distribution_new_collector():
     # ---------- 2) شيت الإهمال ----------
     st.markdown("---")
     st.markdown("### 2️⃣ شيت الإهمال (مصدر عملاء المحصلين الجدد)")
-    neglect_file = st.file_uploader(
+    neglect_file = uploader_input(
         "📂 ارفع شيت إهمال المحصلين القدامى (Excel أو CSV)",
         type=["xlsx", "xls", "csv"],
         key=NEW_COLLECTOR_NEGLECT_KEY,
@@ -11589,14 +11598,14 @@ def _page_distribution_new_assignment():
     )
 
     st.markdown("### 1️⃣ ملف المطالبات (الإسناد الجديد)")
-    claims_file = st.file_uploader(
+    claims_file = uploader_input(
         "📂 ارفع ملف المطالبات (Excel أو CSV)",
         type=["xlsx", "xls", "csv"],
         key=NEW_ASSIGN_CLAIMS_KEY,
     )
 
     st.markdown("### 2️⃣ ملف المحصلين المستهدفين")
-    collectors_file = st.file_uploader(
+    collectors_file = uploader_input(
         "📂 ارفع ملف المحصلين (Excel أو CSV) — عمود فيه أسماء المحصلين",
         type=["xlsx", "xls", "csv"],
         key=NEW_ASSIGN_COLLECTORS_KEY,
@@ -11962,7 +11971,7 @@ def page_distribution():
     st.markdown("---")
     st.subheader("1️⃣ رفع المحفظة واختيار المحصل المستقيل")
 
-    uploaded = st.file_uploader(
+    uploaded = uploader_input(
         "📂 ارفع ملف المحفظة (Excel أو CSV)",
         type=["xlsx", "xls", "csv"],
         key=DISTRIBUTION_UPLOAD_KEY,
@@ -13108,7 +13117,7 @@ def page_rotation():
     )
 
     st.subheader("1️⃣ رفع المحفظة")
-    uploaded = st.file_uploader(
+    uploaded = uploader_input(
         "📂 ارفع ملف المحفظة (فيها كل المحصلين والعملاء) — Excel أو CSV",
         type=["xlsx", "xls", "csv"],
         key=ROTATION_UPLOAD_KEY,
@@ -13748,7 +13757,7 @@ def page_dash_board():
         centered=True,
     )
 
-    uploaded = st.file_uploader(
+    uploaded = uploader_input(
         "📂 ارفع ملف النشاط المصنّف — CSV أو Excel",
         type=["csv", "xlsx", "xls"],
         key=DASH_BOARD_UPLOAD_KEY,
@@ -14015,7 +14024,7 @@ def page_phone_cleaning():
         "ارفع الشيت وحدد أعمدة الأرقام — هتطلع كل رقم صحيح (10 خانات وبيبدأ بـ 0) في عمود جانبي لكل صف",
     )
 
-    uploaded = st.file_uploader(
+    uploaded = uploader_input(
         "📂 ارفع ملف الأرقام — Excel أو CSV",
         type=["xlsx", "xls", "csv"],
         key=PHONE_CLEAN_UPLOAD_KEY,
@@ -15189,7 +15198,7 @@ def _cpr_read_table(data, filename, sheet):
 
 
 def _cpr_upload(label, key, help_text):
-    uploaded = st.file_uploader(
+    uploaded = uploader_input(
         label, type=["xlsx", "xls", "csv"], key=key, help=help_text,
         on_change=sync_file_cache, args=(key, f"cpr_{key}", (CPR_RESULT_KEY,)),
     )
@@ -15750,6 +15759,1002 @@ def page_collectors_performance():
     _cpr_render_quality(result)
 
 
+# ==========================================================
+# 🔴 النظام اللايف — سحب المحفظة والنشاط والسدادات مباشرة من Odoo
+# كل صفحات النظام الأساسي بتشتغل زي ما هي: بدل رفع الملف، الداتا بتتسحب
+# من Odoo للشركات اللي بتختارها، وتتفلتر على الفترة (للنشاط والسداد).
+# ==========================================================
+import json
+import os
+import ssl
+import time
+import ast
+import http.cookiejar
+import urllib.error
+import urllib.request
+
+LIVE_MODE_BASIC = "📁 النظام الأساسي (رفع ملفات)"
+LIVE_MODE_LIVE = "🔴 النظام اللايف (Odoo)"
+LIVE_MODE_KEY = "system_mode"
+LIVE_CONN_KEY = "live_connection"
+LIVE_CLIENT_KEY = "_live_client_obj"
+LIVE_VERSION_KEY = "live_data_version"
+LIVE_FILES_KEY = "_live_files_store"
+LIVE_COMPANIES_KEY = "live_companies"
+LIVE_RANGE_KEY = "live_range_choice"
+LIVE_LAST_INFO_KEY = "live_last_fetch_info"
+LIVE_CLASSIFY_OK_KEY = "_live_classify_ok"
+
+LIVE_PORTFOLIO_LABELS = [
+    "Salesperson", "Portfolio Name", "Net Amount", "Opportunity", "Payment", "Account Number", "Assign Date",
+    "Debit Date", "Debitor", "Debitor Name", "Classification", "Final State", "Main State", "Sub State",
+    "رقم جوال المؤمن", "رقم جوال المالك", "Amount", "أصل المديونية", "Portfolio Type", "Follow up Due Date",
+    "Follow up Last Date", "ID", "Debitor Phone", "رقم الوثيقة", "Priority Category",
+]
+LIVE_COMPANY_FIELD_GUESS = ["Portfolio Type", "Portfolio Name", "Company", "اسم الشركة", "الشركة", "Portfolio", "المحفظة"]
+LIVE_PAYMENT_MODEL_HINTS = ["collection request", "request collection", "collection", "payment", "سداد", "تحصيل"]
+LIVE_ACTIVITY_MODEL_HINTS = ["activity", "call", "statement", "note", "افادة", "إفادة", "نشاط"]
+LIVE_RANGE_CHOICES = ["اليوم", "أمس", "آخر 7 أيام", "هذا الأسبوع", "هذا الشهر", "الشهر السابق", "مخصص"]
+LIVE_SKIP_FIELD_TYPES = {"binary", "html", "one2many", "many2many", "serialized", "properties", "properties_definition"}
+LIVE_SKIP_FIELDS = {"__last_update", "write_uid", "write_date", "display_name", "message_ids", "message_follower_ids"}
+
+LIVE_DEFAULT_CONFIG = {
+    "base_url": "https://ejada.sa",
+    "db": "",
+    "login": "",
+    "action_id": 550,
+    "lang": "en_US",
+    "tz": "Asia/Riyadh",
+    "page_size": 1500,
+    "timeout": 120,
+    "external_ids": True,
+    "datasets": {
+        "portfolio": {"model": "crm.lead", "use_action_domain": True, "company_field": "", "extra_fields": []},
+        "payments": {"model": "", "company_field": "", "date_field": "", "fetch_all_simple": True, "extra_fields": []},
+        "activity": {"model": "", "company_field": "", "date_field": "", "fetch_all_simple": True, "extra_fields": []},
+    },
+    "companies": {"الوطنية للتأمين": ["الوطنية"], "تري للتأمين": ["تري"]},
+}
+
+
+def _live_config_path():
+    try:
+        base = os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        base = os.getcwd()
+    return os.path.join(base, "live_config.json")
+
+
+def live_load_config():
+    cfg = json.loads(json.dumps(LIVE_DEFAULT_CONFIG))
+    try:
+        with open(_live_config_path(), "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return cfg
+    for key, value in saved.items():
+        if key == "datasets" and isinstance(value, dict):
+            for name, sub in value.items():
+                cfg["datasets"].setdefault(name, {}).update(sub)
+        elif key == "companies" and isinstance(value, dict):
+            cfg["companies"].update(value)
+        else:
+            cfg[key] = value
+    return cfg
+
+
+def live_save_config(cfg):
+    safe = {k: v for k, v in cfg.items() if k not in ("secret", "password", "api_key")}
+    with open(_live_config_path(), "w", encoding="utf-8") as handle:
+        json.dump(safe, handle, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------- عميل Odoo (JSON-RPC)
+class OdooError(Exception):
+    """خطأ في الاتصال أو في رد Odoo."""
+
+
+class OdooClient:
+    def __init__(self, base_url, db, login, secret, timeout=120, lang="en_US", tz="Asia/Riyadh"):
+        self.base_url = (base_url or "").strip().rstrip("/")
+        self.db = (db or "").strip()
+        self.login = (login or "").strip()
+        self.secret = secret or ""
+        self.timeout = timeout
+        self.lang = lang
+        self.tz = tz
+        self.uid = None
+        self.user_name = None
+        self._mode = None
+        self._seq = 0
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._jar),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
+
+    # ---- النقل ----
+    def _post(self, path, payload):
+        body = json.dumps(payload).encode("utf-8")
+        last_error = None
+        for attempt in range(3):
+            request = urllib.request.Request(
+                self.base_url + path, data=body, headers={"Content-Type": "application/json"}
+            )
+            try:
+                with self._opener.open(request, timeout=self.timeout) as response:
+                    text = response.read().decode("utf-8")
+                break
+            except urllib.error.HTTPError as error:
+                if error.code >= 500 and attempt < 2:
+                    last_error = error
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise OdooError(f"السيرفر رد بـ HTTP {error.code} على {path}") from error
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+                last_error = error
+                time.sleep(1.5 * (attempt + 1))
+        else:
+            raise OdooError(f"تعذر الوصول للسيرفر ({self.base_url}): {last_error}")
+        try:
+            out = json.loads(text)
+        except ValueError as error:
+            raise OdooError("رد غير متوقع من السيرفر (مش JSON) — اتأكد من الرابط") from error
+        if out.get("error"):
+            err = out["error"]
+            data = err.get("data") or {}
+            raise OdooError(str(data.get("message") or err.get("message") or "خطأ من Odoo"))
+        return out.get("result")
+
+    def _rpc(self, service, method, args):
+        self._seq += 1
+        return self._post("/jsonrpc", {
+            "jsonrpc": "2.0", "method": "call", "id": self._seq,
+            "params": {"service": service, "method": method, "args": args},
+        })
+
+    # ---- الدخول ----
+    def version(self):
+        return self._rpc("common", "version", [])
+
+    def list_dbs(self):
+        try:
+            return self._rpc("db", "list", []) or []
+        except OdooError:
+            return []
+
+    def authenticate(self):
+        errors = []
+        try:
+            uid = self._rpc("common", "authenticate", [self.db, self.login, self.secret, {}])
+            if uid:
+                self.uid, self._mode = uid, "jsonrpc"
+                self._load_user_name()
+                return uid
+        except OdooError as error:
+            errors.append(str(error))
+        try:
+            self._seq += 1
+            result = self._post("/web/session/authenticate", {
+                "jsonrpc": "2.0", "method": "call", "id": self._seq,
+                "params": {"db": self.db, "login": self.login, "password": self.secret},
+            })
+            uid = (result or {}).get("uid")
+            if uid:
+                self.uid, self._mode = uid, "session"
+                self._load_user_name()
+                return uid
+        except OdooError as error:
+            errors.append(str(error))
+        detail = f" ({errors[0]})" if errors else ""
+        raise OdooError("بيانات الدخول أو اسم قاعدة البيانات غلط" + detail)
+
+    def _load_user_name(self):
+        try:
+            rows = self.execute("res.users", "read", [[self.uid]], {"fields": ["name"]})
+            self.user_name = rows[0]["name"] if rows else None
+        except OdooError:
+            self.user_name = None
+
+    # ---- الاستدعاء ----
+    def execute(self, model, method, args=None, kwargs=None):
+        if self.uid is None:
+            raise OdooError("لسه ما سجلتش دخول على Odoo")
+        args = list(args or [])
+        kwargs = dict(kwargs or {})
+        context = dict(kwargs.get("context") or {})
+        context.setdefault("lang", self.lang)
+        context.setdefault("tz", self.tz)
+        kwargs["context"] = context
+        if self._mode == "session":
+            self._seq += 1
+            return self._post(f"/web/dataset/call_kw/{model}/{method}", {
+                "jsonrpc": "2.0", "method": "call", "id": self._seq,
+                "params": {"model": model, "method": method, "args": args, "kwargs": kwargs},
+            })
+        return self._rpc("object", "execute_kw", [self.db, self.uid, self.secret, model, method, args, kwargs])
+
+    def fields_get(self, model):
+        return self.execute(model, "fields_get", [], {"attributes": ["string", "type", "relation", "selection", "store"]})
+
+    def search_count(self, model, domain):
+        return int(self.execute(model, "search_count", [domain or []]))
+
+    def search_read(self, model, domain, fields, offset=0, limit=None, order="id"):
+        return self.execute(model, "search_read", [domain or []], {
+            "fields": fields, "offset": offset, "limit": limit, "order": order,
+        })
+
+    def search_read_all(self, model, domain, fields, page_size=1500, max_rows=400000, progress=None):
+        total = self.search_count(model, domain)
+        limit_total = min(total, max_rows)
+        rows, offset = [], 0
+        while offset < limit_total:
+            chunk = self.search_read(model, domain, fields, offset=offset, limit=min(page_size, limit_total - offset))
+            if not chunk:
+                break
+            rows.extend(chunk)
+            offset += len(chunk)
+            if progress:
+                progress(len(rows), limit_total)
+        return rows, total
+
+
+# ---------------------------------------------------------------- تحويل البيانات لشكل ملف التصدير
+def _live_value(value, field):
+    ftype = field.get("type")
+    if value is False and ftype != "boolean":
+        return None
+    if value is None:
+        return None
+    if ftype == "many2one":
+        return value[1] if isinstance(value, (list, tuple)) and len(value) > 1 else value
+    if ftype in ("one2many", "many2many"):
+        return ", ".join(str(v) for v in value) if value else None
+    if ftype == "selection":
+        return dict(field.get("selection") or []).get(value, value)
+    return value
+
+
+def _live_unique_labels(labels):
+    seen, out = {}, []
+    for label in labels:
+        count = seen.get(label, 0)
+        seen[label] = count + 1
+        out.append(label if count == 0 else f"{label} ({count + 1})")
+    return out
+
+
+def live_records_to_dataframe(records, meta, wanted, tz="Asia/Riyadh"):
+    """records من Odoo → DataFrame أعمدته بأسماء الحقول (Labels) زي ملف التصدير بالظبط."""
+    labels = _live_unique_labels([label for _, label in wanted])
+    columns = {label: [] for label in labels}
+    for record in records:
+        for (tech, _), label in zip(wanted, labels):
+            columns[label].append(_live_value(record.get(tech), meta.get(tech, {})))
+    df = pd.DataFrame(columns)
+    for (tech, _), label in zip(wanted, labels):
+        ftype = meta.get(tech, {}).get("type")
+        if ftype == "datetime":
+            stamp = pd.to_datetime(df[label], errors="coerce", utc=True)
+            df[label] = stamp.dt.tz_convert(tz).dt.tz_localize(None) if tz else stamp.dt.tz_localize(None)
+        elif ftype == "date":
+            df[label] = pd.to_datetime(df[label], errors="coerce")
+    return df
+
+
+def live_resolve_fields(meta, labels, extra_techs=()):
+    """يحوّل أسماء الأعمدة (Labels) لأسماء حقول فنية في Odoo. بيرجّع (المطلوب، اللي مالقيتوش)."""
+    index = {}
+    for tech, info in meta.items():
+        index.setdefault(str(info.get("string", "")).strip().casefold(), tech)
+    wanted, missing, used = [], [], set()
+    for label in labels:
+        tech = index.get(str(label).strip().casefold())
+        if tech is None or tech in used:
+            if tech is None:
+                missing.append(label)
+            continue
+        used.add(tech)
+        wanted.append((tech, label))
+    for tech in extra_techs or ():
+        if tech in meta and tech not in used:
+            used.add(tech)
+            wanted.append((tech, meta[tech].get("string") or tech))
+    return wanted, missing
+
+
+def live_simple_fields(meta, preferred_labels=(), limit=120):
+    """كل الحقول البسيطة المخزنة (من غير binary / one2many ...) والمطلوبة أولًا."""
+    preferred = {str(label).strip().casefold() for label in preferred_labels}
+    first, rest = [], []
+    for tech, info in sorted(meta.items()):
+        if info.get("type") in LIVE_SKIP_FIELD_TYPES or tech in LIVE_SKIP_FIELDS or info.get("store") is False:
+            continue
+        item = (tech, info.get("string") or tech)
+        (first if str(item[1]).strip().casefold() in preferred else rest).append(item)
+    return (first + rest)[:limit]
+
+
+def live_guess_company_field(meta):
+    index = {str(info.get("string", "")).strip().casefold(): tech for tech, info in meta.items()}
+    for label in LIVE_COMPANY_FIELD_GUESS:
+        tech = index.get(label.casefold())
+        if tech and meta[tech].get("type") in ("char", "many2one", "selection", "text"):
+            return tech
+    return ""
+
+
+def live_company_domain(meta, field, keywords):
+    keywords = [k for k in (keywords or []) if str(k).strip()]
+    if not field or field not in meta or not keywords:
+        return []
+    if meta[field].get("type") == "selection":
+        wanted = [kw.casefold() for kw in keywords]
+        keys = [
+            key for key, label in (meta[field].get("selection") or [])
+            if any(kw in str(label).casefold() or kw in str(key).casefold() for kw in wanted)
+        ]
+        return [(field, "in", keys)] if keys else [("id", "=", 0)]
+    terms = [(field, "ilike", kw) for kw in keywords]
+    return ["|"] * (len(terms) - 1) + terms
+
+
+def live_range_domain(meta, field, start, end, tz="Asia/Riyadh"):
+    if not field or field not in meta or start is None or end is None:
+        return []
+    if meta[field].get("type") == "date":
+        return [(field, ">=", f"{start:%Y-%m-%d}"), (field, "<=", f"{end:%Y-%m-%d}")]
+    low = pd.Timestamp(start).tz_localize(tz).tz_convert("UTC").strftime("%Y-%m-%d %H:%M:%S")
+    high = (pd.Timestamp(end) + pd.Timedelta(days=1)).tz_localize(tz).tz_convert("UTC") - pd.Timedelta(seconds=1)
+    return [(field, ">=", low), (field, "<=", high.strftime("%Y-%m-%d %H:%M:%S"))]
+
+
+def live_action_domain(client, action_id):
+    """فلتر القائمة (action) اللي في الرابط — لو كان تعبير ثابت بنستخدمه، لو ديناميكي بنتجاهله."""
+    try:
+        rows = client.execute("ir.actions.act_window", "read", [[int(action_id)]], {"fields": ["domain", "res_model", "name"]})
+    except (OdooError, ValueError, TypeError) as error:
+        return [], f"تعذر قراءة الـ action رقم {action_id}: {error}"
+    if not rows:
+        return [], f"الـ action رقم {action_id} مش موجود"
+    text = (rows[0].get("domain") or "").strip()
+    if not text or text in ("[]", "False"):
+        return [], "فلتر القائمة فاضي"
+    try:
+        domain = ast.literal_eval(text)
+        if not isinstance(domain, list):
+            raise ValueError
+        return [list(x) if isinstance(x, tuple) else x for x in domain], f"اتطبق فلتر القائمة: {text}"
+    except (ValueError, SyntaxError):
+        return [], "فلتر القائمة فيه تعبيرات ديناميكية (زي uid) فاتتجاهل"
+
+
+def live_attach_external_ids(client, model, ids, df, label="ID"):
+    """ID الخارجي (module.name) زي ملف التصدير؛ لو مفيش بنولّد __export__.model_id."""
+    mapping = {}
+    for start in range(0, len(ids), 2000):
+        chunk = ids[start:start + 2000]
+        rows = client.execute("ir.model.data", "search_read", [[("model", "=", model), ("res_id", "in", chunk)]],
+                              {"fields": ["module", "name", "res_id"]})
+        for row in rows:
+            mapping.setdefault(row["res_id"], f"{row['module']}.{row['name']}")
+    prefix = model.replace(".", "_")
+    df[label] = [mapping.get(i, f"__export__.{prefix}_{i}") for i in ids]
+    return df
+
+
+# ---------------------------------------------------------------- سحب مجموعة بيانات
+def _live_candidate_labels():
+    groups = [
+        COLLECTED_BY_CANDIDATES, SALES_PERSON_CANDIDATES, CREATED_ON_CANDIDATES, SCHEDULE_PAYMENT_DATE_CANDIDATES,
+        CASE_PAYMENT_CANDIDATES, PROMISE_NET_AMOUNT_CANDIDATES, PAYMENT_ACCOUNT_CANDIDATES, PAYMENT_CLIENT_CANDIDATES,
+        SCHEDULE_DEBITOR_CANDIDATES, ACCOUNT_NUMBER_CANDIDATES, ID_CANDIDATES, CLAIM_CANDIDATES, NOTES_CANDIDATES,
+        STATUS_CANDIDATES,
+    ]
+    out = []
+    for group in groups:
+        out.extend(group)
+    return out
+
+
+def live_guess_date_field(meta, labels):
+    index = {str(info.get("string", "")).strip().casefold(): tech for tech, info in meta.items()}
+    for label in labels:
+        tech = index.get(str(label).strip().casefold())
+        if tech and meta[tech].get("type") in ("date", "datetime"):
+            return tech
+    return "create_date" if "create_date" in meta else ""
+
+
+def live_fetch_dataset(client, cfg, dataset, keywords, date_range=None, progress=None):
+    """بيسحب dataset ('portfolio' | 'payments' | 'activity') ويرجّع (DataFrame, info)."""
+    dcfg = cfg["datasets"][dataset]
+    model = (dcfg.get("model") or "").strip()
+    names = {"portfolio": "المحفظة", "payments": "السدادات", "activity": "النشاط"}
+    if not model:
+        raise OdooError(f"لسه ما اخترتش موديل {names[dataset]} في «🔌 إعداد Odoo».")
+    meta = client.fields_get(model)
+    if not meta:
+        raise OdooError(f"الموديل {model} مش موجود أو مفيش صلاحية عليه.")
+    info = {"model": model, "notes": [], "missing": [], "dataset": dataset}
+
+    domain = []
+    if dataset == "portfolio":
+        wanted, missing = live_resolve_fields(meta, dcfg.get("labels") or LIVE_PORTFOLIO_LABELS, dcfg.get("extra_fields"))
+        if dcfg.get("use_action_domain") and cfg.get("action_id"):
+            action_domain, note = live_action_domain(client, cfg["action_id"])
+            domain += action_domain
+            info["notes"].append(note)
+    else:
+        labels = _live_candidate_labels()
+        if dcfg.get("fetch_all_simple", True):
+            wanted = live_simple_fields(meta, labels)
+            wanted += [(t, meta[t].get("string") or t) for t in (dcfg.get("extra_fields") or [])
+                       if t in meta and t not in {w[0] for w in wanted}]
+            missing = []
+        else:
+            wanted, missing = live_resolve_fields(meta, labels, dcfg.get("extra_fields"))
+        date_field = dcfg.get("date_field") or live_guess_date_field(
+            meta, SCHEDULE_PAYMENT_DATE_CANDIDATES + CREATED_ON_CANDIDATES
+        )
+        if date_range and date_field:
+            domain += live_range_domain(meta, date_field, date_range[0], date_range[1], client.tz)
+            info["date_field"] = date_field
+    info["missing"] = missing
+    if not wanted:
+        raise OdooError(f"مفيش أي عمود مطابق في الموديل {model}.")
+
+    company_field = dcfg.get("company_field") or (live_guess_company_field(meta) if dataset == "portfolio" else "")
+    company_domain = live_company_domain(meta, company_field, keywords)
+    if company_domain:
+        domain += company_domain
+    info["company_field"] = company_field
+    info["domain"] = domain
+
+    techs = list(dict.fromkeys(tech for tech, _ in wanted))
+    if "id" not in techs:
+        techs.append("id")
+    records, total = client.search_read_all(
+        model, domain, techs, page_size=int(cfg.get("page_size") or 1500), progress=progress
+    )
+    df = live_records_to_dataframe(records, meta, wanted, tz=client.tz)
+    info["total"] = total
+    if dataset == "portfolio" and cfg.get("external_ids", True) and "ID" in df.columns:
+        try:
+            df = live_attach_external_ids(client, model, [r["id"] for r in records], df, label="ID")
+        except OdooError as error:
+            info["notes"].append(f"تعذر قراءة الـ ID الخارجي: {error}")
+    return df, info
+
+
+def _live_full_name_key(value):
+    """اسم المحصل بالكامل (بما فيه بادئة الشركة) عشان Watanya || محمد ما يتلخبطش مع Tree || محمد."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip().casefold()
+
+
+def live_restrict_to_portfolio(df, portfolio_df):
+    """لو السدادات/النشاط مفيهمش حقل شركة: نحصرهم على حسابات أو محصلين محفظة الشركة."""
+    if df is None or df.empty or portfolio_df is None or portfolio_df.empty:
+        return df, "بدون تقييد"
+    left, right, matched, total = _cpr_pick_key(df, portfolio_df)
+    if left and matched >= 10 and total and matched / total >= 0.005:
+        keys = set(_cpr_id_key(portfolio_df[right]).dropna().unique())
+        keep = _cpr_id_key(df[left]).isin(keys)
+        return df[keep].reset_index(drop=True), f"اتقيّدت على حسابات المحفظة (الربط: {left} ↔ {right})"
+    owner_col = find_column(portfolio_df, SALES_PERSON_CANDIDATES)
+    data_col = find_column(df, COLLECTED_BY_CANDIDATES + SALES_PERSON_CANDIDATES)
+    if owner_col and data_col:
+        full = {k for k in portfolio_df[owner_col].map(_live_full_name_key) if k}
+        keep = df[data_col].map(_live_full_name_key).isin(full)
+        if keep.any():
+            return df[keep].reset_index(drop=True), f"اتقيّدت على محصلين المحفظة بالاسم الكامل (عمود {data_col})"
+        short = {k for k in portfolio_df[owner_col].map(_cpr_name_key) if k}
+        keep = df[data_col].map(_cpr_name_key).isin(short)
+        return df[keep].reset_index(drop=True), (
+            f"اتقيّدت على محصلين المحفظة بالاسم المختصر (عمود {data_col}) — لو فيه أسماء مشتركة بين الشركات "
+            "حدّد حقل الشركة في إعداد الموديل"
+        )
+    return df, "مقدرتش أقيّد بالشركة (مفيش حقل شركة ولا مفتاح ربط) — البيانات لكل الشركات"
+
+
+# ---------------------------------------------------------------- ملف افتراضي يتصرف زي الملف المرفوع
+class LiveVirtualFile:
+    """بديل UploadedFile: بيحمل DataFrame جاهز ويطلّع إكسيل لو الصفحة طلبت البايتات."""
+
+    is_live = True
+    type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    def __init__(self, df, name, signature, label=""):
+        self.df = df
+        self.name = name
+        self.signature = signature
+        self.label = label
+        self.size = int(len(df))
+        self._bytes = None
+
+    def getvalue(self):
+        if self._bytes is None:
+            buffer = io.BytesIO()
+            with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                self.df.to_excel(writer, index=False)
+            self._bytes = buffer.getvalue()
+        return self._bytes
+
+    def read(self):
+        return self.getvalue()
+
+
+def _live_with_group_row(df, label, count):
+    """التصدير الأصلي أول صف بعد العناوين فيه عنوان مجموعة (مثلاً «الوطنية (20214)») والنظام بيحذفه."""
+    if df is None or df.empty:
+        return df
+    row = {col: None for col in df.columns}
+    first = find_column(df, SALES_PERSON_CANDIDATES) or df.columns[0]
+    row[first] = f"{label} ({count})"
+    return pd.concat([pd.DataFrame([row]), df], ignore_index=True)
+
+
+# ---------------------------------------------------------------- الاتصال والحالة
+def _live_secrets():
+    try:
+        return dict(st.secrets["odoo"])
+    except Exception:
+        return {}
+
+
+def live_get_client():
+    """العميل المتصل (لو سجلت دخول)، أو None."""
+    conn = st.session_state.get(LIVE_CONN_KEY)
+    client = st.session_state.get(LIVE_CLIENT_KEY)
+    if conn and client is not None and getattr(client, "uid", None):
+        return client
+    return None
+
+
+def live_connect(cfg, secret):
+    client = OdooClient(cfg["base_url"], cfg["db"], cfg["login"], secret, timeout=int(cfg.get("timeout") or 120),
+                        lang=cfg.get("lang") or "en_US", tz=cfg.get("tz") or "Asia/Riyadh")
+    client.authenticate()
+    st.session_state[LIVE_CLIENT_KEY] = client
+    st.session_state[LIVE_CONN_KEY] = {"base_url": client.base_url, "db": client.db, "login": client.login,
+                                       "uid": client.uid, "name": client.user_name}
+    st.session_state[LIVE_VERSION_KEY] = st.session_state.get(LIVE_VERSION_KEY, 0) + 1
+    return client
+
+
+def live_resolve_range(choice, custom=None, tz="Asia/Riyadh"):
+    today = pd.Timestamp.now(tz=tz).tz_localize(None).normalize()
+    if choice == "اليوم":
+        start = end = today
+    elif choice == "أمس":
+        start = end = today - pd.Timedelta(days=1)
+    elif choice == "آخر 7 أيام":
+        start, end = today - pd.Timedelta(days=6), today
+    elif choice == "هذا الأسبوع":
+        start, end = today - pd.Timedelta(days=(today.weekday() + 2) % 7), today
+    elif choice == "هذا الشهر":
+        start, end = today.replace(day=1), today
+    elif choice == "الشهر السابق":
+        end = today.replace(day=1) - pd.Timedelta(days=1)
+        start = end.replace(day=1)
+    else:
+        start, end = (pd.Timestamp(custom[0]), pd.Timestamp(custom[1])) if custom else (today, today)
+    return start.date(), end.date()
+
+
+def _live_range_for_key(key, cfg):
+    """تجميع يومي/أسبوعي/شهري في صفحة التصنيف بيحدد فترته لوحده؛ غير كده بنستخدم فترة الـ sidebar."""
+    tz = cfg.get("tz") or "Asia/Riyadh"
+    today = pd.Timestamp.now(tz=tz).tz_localize(None).normalize()
+    key = str(key)
+    if key.startswith(("upload_period_", "upload_daily")):
+        return today.date(), today.date()
+    if key.startswith("upload_weekly_week_"):
+        try:
+            week = int(key.rsplit("_", 1)[1])
+        except ValueError:
+            week = 1
+        first = today.replace(day=1) + pd.Timedelta(days=7 * (week - 1))
+        last = min(first + pd.Timedelta(days=6), today.replace(day=1) + pd.offsets.MonthEnd(0))
+        return first.date(), last.date()
+    if key.startswith("upload_monthly"):
+        return today.replace(day=1).date(), (today.replace(day=1) + pd.offsets.MonthEnd(0)).date()
+    choice = st.session_state.get(LIVE_RANGE_KEY, "اليوم")
+    custom = (st.session_state.get("live_range_from"), st.session_state.get("live_range_to"))
+    return live_resolve_range(choice, custom if all(custom) else None, tz)
+
+
+def _live_selected_companies(key=None):
+    key = str(key or "")
+    if key.startswith("promises_upload_"):
+        return ["الوطنية للتأمين" if key.endswith("wataniya") else "تري للتأمين"]
+    if key.startswith("upload_") and st.session_state.get("selected_company"):
+        return [st.session_state["selected_company"]]
+    chosen = list(st.session_state.get(LIVE_COMPANIES_KEY) or [])
+    return chosen or list(COMPANIES)
+
+
+def _live_source_for_key(key):
+    """upload key → (dataset, needs_group_row). None يعني نفضل على الرفع العادي."""
+    key = str(key or "")
+    exact = {
+        "neglect_upload": ("portfolio", True), "new_portfolio_up": ("portfolio", True),
+        "schedule_portfolio_upload": ("portfolio", True), "schedule_payments_upload": ("payments", False),
+        "case_errors_upload": ("portfolio", True), "dash_wallet_upload": ("portfolio", False),
+        "dash_payments_upload": ("payments", False), "dash_upload_v3": ("activity_classified", False),
+        "cpr_up_portfolio": ("portfolio", False), "cpr_up_payments": ("payments", False),
+        "cpr_up_activity": ("activity_classified", False),
+        NEW_COLLECTOR_PORTFOLIO_KEY: ("portfolio", True), NEW_ASSIGN_CLAIMS_KEY: ("portfolio", True),
+        NEW_ASSIGN_COLLECTORS_KEY: ("collectors", False), DISTRIBUTION_UPLOAD_KEY: ("portfolio", True),
+        ROTATION_UPLOAD_KEY: ("portfolio", True), DASH_BOARD_UPLOAD_KEY: ("activity_classified", False),
+        PHONE_CLEAN_UPLOAD_KEY: ("portfolio", False),
+    }
+    if key in exact:
+        return exact[key]
+    if key.startswith("promises_upload_"):
+        return ("portfolio", True)
+    if key.startswith(("upload_period_", "upload_daily", "upload_weekly_", "upload_monthly")):
+        return ("activity_raw", True)
+    return None
+
+
+def _live_label(dataset):
+    return {"portfolio": "المحفظة", "payments": "السدادات", "activity_raw": "النشاط (إفادات خام)",
+            "activity_classified": "النشاط المصنّف", "collectors": "المحصلين"}.get(dataset, dataset)
+
+
+def _live_keywords(cfg, companies):
+    out = []
+    for company in companies:
+        out.extend(cfg["companies"].get(company, []) or [])
+    return list(dict.fromkeys(out))
+
+
+def _live_progress_factory(label):
+    bar = st.progress(0.0, text=f"جارٍ سحب {label} من Odoo...")
+
+    def update(done, total):
+        bar.progress(min(done / total, 1.0) if total else 1.0, text=f"جارٍ سحب {label}: {done:,} / {total:,}")
+
+    return bar, update
+
+
+def _live_load_df(client, cfg, dataset, companies, rng, portfolio_cache):
+    """بيسحب dataset واحد (مع كاش لمدة 10 دقايق) ويطبّق تقييد الشركة لو لازم."""
+    version = st.session_state.get(LIVE_VERSION_KEY, 0)
+    keywords = _live_keywords(cfg, companies)
+    cache_key = (dataset, tuple(companies), rng if dataset in ("payments", "activity") else None, version,
+                 json.dumps(cfg["datasets"].get(dataset, {}), sort_keys=True, default=str), cfg.get("action_id"))
+    store = st.session_state.setdefault("_live_df_cache", {})
+    hit = store.get(cache_key)
+    if hit and time.time() - hit["at"] < 600:
+        return hit["df"], hit["info"]
+    bar, progress = _live_progress_factory(_live_label(dataset))
+    try:
+        df, info = live_fetch_dataset(client, cfg, dataset, keywords, rng, progress)
+    finally:
+        bar.empty()
+    if dataset in ("payments", "activity") and not info.get("company_field"):
+        if portfolio_cache is None:
+            portfolio_cache, _ = _live_load_df(client, cfg, "portfolio", companies, None, None)
+        df, note = live_restrict_to_portfolio(df, portfolio_cache)
+        info["notes"].append(note)
+    info["rows"] = int(len(df))
+    info["fetched_at"] = pd.Timestamp.now(tz=cfg.get("tz") or "Asia/Riyadh").strftime("%Y-%m-%d %H:%M:%S")
+    store[cache_key] = {"df": df, "info": info, "at": time.time()}
+    st.session_state[LIVE_LAST_INFO_KEY] = {**st.session_state.get(LIVE_LAST_INFO_KEY, {}), dataset: info}
+    return df, info
+
+
+def live_classify_activity(raw_df, company_label):
+    """نفس خطوات تصنيف صفحة «تصنيف المكالمات» على نشاط Odoo (من غير استراحة)."""
+    df = raw_df.copy()
+    if ORIGINAL_TEXT_COL in df.columns:
+        df = df.rename(columns={ORIGINAL_TEXT_COL: MODEL_TEXT_COL})
+    if MODEL_TEXT_COL not in df.columns:
+        raise OdooError(f"عمود الإفادة ('{ORIGINAL_TEXT_COL}') مش موجود في نشاط Odoo — راجع حقول موديل النشاط.")
+    tokenizer, model, device = load_model()
+    preds, confidences = predict_batch(df[MODEL_TEXT_COL].fillna("").astype(str).tolist(), tokenizer, model, device)
+    result = df.copy()
+    result[CLASSIFICATION_COL] = preds
+    result["نسبة_الثقة"] = [round(c * 100, 1) for c in confidences]
+    sales_col = find_column(result, SALES_PERSON_CANDIDATES)
+    time_col = find_column(result, CREATED_ON_CANDIDATES)
+    claim_col = find_column(result, CLAIM_CANDIDATES)
+    result, _ = remove_claim_duplicates(result, claim_col, time_col)
+    if sales_col and time_col:
+        result = calculate_wasted_time(result, sales_col, time_col, None, None)
+    result = result.rename(columns={MODEL_TEXT_COL: ORIGINAL_TEXT_COL})
+    result = add_reach_and_nationality_columns(result)
+    result["الشركة"] = company_label
+    result["الفترة"] = "لايف"
+    return result
+
+
+def live_get_file(key):
+    """الملف الافتراضي للـ uploader ده (أو None لو مش متاح)، مع رسالة الحالة."""
+    source = _live_source_for_key(key)
+    if source is None:
+        return None, None, "uploader_without_live"
+    dataset, group_row = source
+    client = live_get_client()
+    if client is None:
+        return None, None, "not_connected"
+    cfg = live_load_config()
+    companies = _live_selected_companies(key)
+    rng = _live_range_for_key(key, cfg) if dataset in ("payments", "activity_raw", "activity_classified") else None
+    version = st.session_state.get(LIVE_VERSION_KEY, 0)
+    sig_parts = (dataset, tuple(companies), rng, version, group_row, cfg.get("action_id"),
+                 json.dumps(cfg["datasets"], sort_keys=True, default=str), json.dumps(cfg["companies"], sort_keys=True))
+    signature = hashlib.sha256(repr(sig_parts).encode("utf-8")).hexdigest()
+    files = st.session_state.setdefault(LIVE_FILES_KEY, {})
+    if signature in files:
+        return files[signature], signature, "ok"
+
+    if dataset == "activity_classified" and not st.session_state.get(f"{LIVE_CLASSIFY_OK_KEY}:{signature}"):
+        return None, signature, "needs_classify"
+    try:
+        if dataset == "portfolio":
+            df, info = _live_load_df(client, cfg, "portfolio", companies, None, None)
+        elif dataset == "collectors":
+            port, info = _live_load_df(client, cfg, "portfolio", companies, None, None)
+            col = find_column(port, SALES_PERSON_CANDIDATES)
+            names = sorted({str(n).strip() for n in port[col].dropna()}) if col else []
+            names = [n for n in names if not re.search(CPR_SYSTEM_OWNER_PATTERN, _cpr_name_key(n))]
+            df = pd.DataFrame({"Sales Person": names})
+        else:
+            port, _ = _live_load_df(client, cfg, "portfolio", companies, None, None)
+            raw_dataset = "payments" if dataset == "payments" else "activity"
+            df, info = _live_load_df(client, cfg, raw_dataset, companies, rng, port)
+            if dataset == "activity_classified":
+                with st.spinner("جارٍ تصنيف نشاط Odoo بالموديل (ممكن ياخد وقت حسب عدد الإفادات)..."):
+                    df = live_classify_activity(df, " + ".join(companies))
+    except OdooError as error:
+        return None, signature, f"error:{error}"
+    except Exception as error:  # noqa: BLE001 — نعرض أي خطأ غير متوقع للمستخدم بدل ما الصفحة تقع
+        return None, signature, f"error:{type(error).__name__}: {error}"
+
+    count = len(df)
+    if group_row:
+        df = _live_with_group_row(df, " + ".join(companies), count)
+    stamp = pd.Timestamp.now(tz=cfg.get("tz") or "Asia/Riyadh").strftime("%Y%m%d_%H%M")
+    name = f"live_{dataset}_{'_'.join(companies)}_{stamp}.xlsx".replace(" ", "_")
+    vf = LiveVirtualFile(df, name, signature, label=_live_label(dataset))
+    vf.live_info = {"rows": count, "companies": companies, "range": rng, "dataset": dataset}
+    files[signature] = vf
+    return vf, signature, "ok"
+
+
+def _live_sync_caches(widget_key, signature, args):
+    """بديل sync_file_cache للملف الافتراضي: يمسح النتايج القديمة لما الداتا اللايف تتغير."""
+    if not args:
+        return
+    _, cache_scope, result_keys = args
+    cache = st.session_state.setdefault(APP_DATA_CACHE_KEY, {})
+    previous = cache.get(cache_scope)
+    if previous and previous.get("file_hash") != signature:
+        _clear_cached_results(result_keys)
+    cache[cache_scope] = {"file_hash": signature, "filename": f"live:{widget_key}"}
+
+
+def uploader_input(label, type=None, key=None, on_change=None, args=None, **kwargs):
+    """بديل st.file_uploader: في النظام الأساسي = رفع عادي، وفي اللايف = داتا Odoo."""
+    live = st.session_state.get(LIVE_MODE_KEY) == LIVE_MODE_LIVE
+    if live and key and _live_source_for_key(key) is not None:
+        use_file = st.toggle("📁 ارفع ملف بدل اللايف", key=f"{key}__use_file", value=False)
+        if not use_file:
+            vf, signature, status = live_get_file(key)
+            if vf is not None:
+                info = getattr(vf, "live_info", {})
+                rng = info.get("range")
+                range_txt = f" · {rng[0]} → {rng[1]}" if rng and rng[0] != rng[1] else (f" · {rng[0]}" if rng else "")
+                st.success(f"🔴 لايف · {vf.label} · {info.get('rows', 0):,} صف · {' + '.join(info.get('companies', []))}{range_txt}")
+                _live_sync_caches(key, signature, args)
+                return vf
+            if status == "needs_classify":
+                st.info("🧠 النشاط المصنّف بيتحسب من إفادات Odoo بالموديل — دوس لما تكون جاهز (ممكن ياخد دقايق).")
+                if st.button("🧠 صنّف نشاط Odoo وابدأ", key=f"{key}__classify", type="primary"):
+                    st.session_state[f"{LIVE_CLASSIFY_OK_KEY}:{signature}"] = True
+                    st.rerun()
+                return None
+            if status == "not_connected":
+                st.warning("🔴 اللايف مش متصل — افتح «🔌 إعداد Odoo» وسجّل الدخول، أو ارفع ملف يدويًا من الزرار اللي فوق.")
+                return None
+            if str(status).startswith("error:"):
+                st.error(f"تعذر سحب {_live_label(_live_source_for_key(key)[0])} من Odoo: {status[6:]}")
+                return None
+            return None
+    return st.file_uploader(label, type=type, key=key, on_change=on_change, args=args, **kwargs)
+
+
+# ---------------------------------------------------------------- صفحة إعداد Odoo
+def _live_company_test(client, cfg):
+    meta = client.fields_get(cfg["datasets"]["portfolio"]["model"])
+    field = cfg["datasets"]["portfolio"].get("company_field") or live_guess_company_field(meta)
+    rows = []
+    for company, keywords in cfg["companies"].items():
+        domain = live_company_domain(meta, field, keywords)
+        rows.append({"الشركة": company, "كلمات الفلتر": "، ".join(keywords), "الحقل": field or "—",
+                     "عدد سجلات المحفظة": client.search_count(cfg["datasets"]["portfolio"]["model"], domain)})
+    return pd.DataFrame(rows)
+
+
+def _live_discover_models(client, hints):
+    domain = []
+    terms = []
+    for hint in hints:
+        terms += [("name", "ilike", hint), ("model", "ilike", hint)]
+    domain = ["|"] * (len(terms) - 1) + terms
+    rows = client.execute("ir.model", "search_read", [domain], {"fields": ["name", "model"], "limit": 80, "order": "model"})
+    return [(r["model"], r["name"]) for r in rows if not r["model"].startswith(("ir.", "base.", "bus.", "res.config"))]
+
+
+def _live_pick(label, mapping, current, key, empty_label="— تلقائي —"):
+    """selectbox بأسماء مقروءة (من غير format_func): mapping = {الاسم الفني: النص المعروض}، والناتج هو الاسم الفني."""
+    options = [empty_label] + list(mapping.values())
+    reverse = {text: tech for tech, text in mapping.items()}
+    index = options.index(mapping[current]) if current in mapping else 0
+    return reverse.get(st.selectbox(label, options, index=index, key=key), "")
+
+
+def _live_field_map(meta, types=None):
+    return {tech: f"{info.get('string')} ({tech})" for tech, info in sorted(meta.items(), key=lambda kv: str(kv[1].get("string", "")))
+            if not types or info.get("type") in types}
+
+
+def page_live_setup():
+    page_header("LIVE SYSTEM", "🔌 إعداد Odoo (اللايف)", "اتصال، الموديلات، الشركات، وفترة السحب — وبعدها كل صفحات النظام تشتغل لايف", centered=True)
+    cfg = live_load_config()
+    secrets = _live_secrets()
+    conn = st.session_state.get(LIVE_CONN_KEY)
+
+    st.markdown("### 1) الاتصال")
+    if conn:
+        st.success(f"✅ متصل: {conn.get('name') or conn['login']} · {conn['base_url']} · قاعدة {conn['db']}")
+    c1, c2 = st.columns(2)
+    with c1:
+        base_url = st.text_input("رابط Odoo", value=secrets.get("url", cfg["base_url"]), key="live_in_url")
+        login = st.text_input("المستخدم (Login)", value=secrets.get("login", cfg.get("login", "")), key="live_in_login")
+    with c2:
+        db_default = secrets.get("db", cfg.get("db", ""))
+        db = st.text_input("اسم قاعدة البيانات (DB)", value=db_default, key="live_in_db")
+        secret_default = secrets.get("api_key") or secrets.get("password") or ""
+        secret = st.text_input("API Key (أو كلمة المرور)", value="", type="password", key="live_in_secret",
+                               placeholder="موجود في secrets" if secret_default else "")
+    st.caption("يفضّل API Key من إعدادات المستخدم في Odoo (Preferences ← Account Security). "
+               "ممكن تحط البيانات في `.streamlit/secrets.toml` تحت `[odoo]` بالمفاتيح url و db و login و api_key، ومش بتتحفظ في أي ملف.")
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        if st.button("🔎 اكتشف قواعد البيانات", use_container_width=True, key="live_btn_dbs"):
+            try:
+                dbs = OdooClient(base_url, "", "", "", lang=cfg["lang"]).list_dbs()
+                st.info("قواعد البيانات: " + ("، ".join(dbs) if dbs else "السيرفر مش بيعرض القايمة — اكتب الاسم يدويًا"))
+            except OdooError as error:
+                st.error(str(error))
+    with b2:
+        if st.button("🔌 اتصل واختبر", type="primary", use_container_width=True, key="live_btn_connect"):
+            new_cfg = {**cfg, "base_url": base_url, "db": db, "login": login}
+            try:
+                client = live_connect(new_cfg, secret or secret_default)
+                live_save_config(new_cfg)
+                st.success(f"اتصلت ✅ — المستخدم: {client.user_name or client.login}")
+                st.rerun()
+            except OdooError as error:
+                st.error(str(error))
+    with b3:
+        if st.button("🔄 تحديث بيانات اللايف", use_container_width=True, key="live_btn_refresh"):
+            st.session_state[LIVE_VERSION_KEY] = st.session_state.get(LIVE_VERSION_KEY, 0) + 1
+            st.session_state[LIVE_FILES_KEY] = {}
+            st.session_state["_live_df_cache"] = {}
+            st.success("اتمسح الكاش — أي صفحة هتسحب داتا جديدة.")
+
+    client = live_get_client()
+    if client is None:
+        st.info("سجّل الدخول الأول عشان تقدر تظبط الموديلات والشركات.")
+        return
+
+    st.markdown("### 2) الموديلات")
+    with st.expander("المحفظة (crm.lead)", expanded=False):
+        p = cfg["datasets"]["portfolio"]
+        p["model"] = st.text_input("موديل المحفظة", value=p["model"], key="live_p_model")
+        cfg["action_id"] = st.number_input("رقم الـ action (من الرابط: action=550)", value=int(cfg.get("action_id") or 0), step=1, key="live_p_action")
+        p["use_action_domain"] = st.checkbox("استخدم فلتر القائمة بتاع الـ action", value=bool(p.get("use_action_domain", True)), key="live_p_use_action")
+        try:
+            meta_p = client.fields_get(p["model"])
+        except OdooError as error:
+            meta_p = {}
+            st.error(str(error))
+        guess = p.get("company_field") or live_guess_company_field(meta_p)
+        p["company_field"] = _live_pick("حقل الشركة في المحفظة", _live_field_map(meta_p), guess, "live_p_company_field")
+    for ds, title, hints in (("payments", "السدادات (Collection Request)", LIVE_PAYMENT_MODEL_HINTS),
+                             ("activity", "النشاط (الإفادات)", LIVE_ACTIVITY_MODEL_HINTS)):
+        with st.expander(title, expanded=not cfg["datasets"][ds].get("model")):
+            d = cfg["datasets"][ds]
+            if st.button("🔎 دوّر على الموديلات المناسبة", key=f"live_{ds}_discover"):
+                try:
+                    st.session_state[f"live_{ds}_found"] = _live_discover_models(client, hints)
+                except OdooError as error:
+                    st.error(str(error))
+            found = st.session_state.get(f"live_{ds}_found", [])
+            if found:
+                pick = _live_pick("موديلات مقترحة", {m: f"{m} — {n}" for m, n in found}, "", f"live_{ds}_pick", "— اختار —")
+                if pick:
+                    d["model"] = pick
+            d["model"] = st.text_input(f"موديل {title}", value=d.get("model", ""), key=f"live_{ds}_model")
+            if d["model"]:
+                try:
+                    meta_d = client.fields_get(d["model"])
+                except OdooError as error:
+                    meta_d = {}
+                    st.error(str(error))
+                date_guess = d.get("date_field") or live_guess_date_field(
+                    meta_d, SCHEDULE_PAYMENT_DATE_CANDIDATES + CREATED_ON_CANDIDATES)
+                d["date_field"] = _live_pick("حقل التاريخ للفترة", _live_field_map(meta_d, ("date", "datetime")),
+                                             date_guess, f"live_{ds}_date", "— بدون فلتر فترة —")
+                d["company_field"] = _live_pick(
+                    "حقل الشركة (اختياري — لو فاضي بنقيّد بحسابات/محصلين المحفظة)", _live_field_map(meta_d),
+                    d.get("company_field", ""), f"live_{ds}_company", "— تقييد بالمحفظة —")
+                d["fetch_all_simple"] = st.checkbox("اسحب كل الحقول البسيطة (موصى بيه)", value=bool(d.get("fetch_all_simple", True)), key=f"live_{ds}_all")
+
+    st.markdown("### 3) الشركات")
+    new_companies = {}
+    for company, keywords in cfg["companies"].items():
+        text = st.text_input(f"كلمات فلتر «{company}» (مفصولة بفاصلة)", value="، ".join(keywords), key=f"live_kw_{company}")
+        new_companies[company] = [k.strip() for k in text.replace(",", "،").split("،") if k.strip()]
+    cfg["companies"] = new_companies
+    t1, t2 = st.columns(2)
+    with t1:
+        if st.button("💾 حفظ الإعدادات", use_container_width=True, key="live_btn_save"):
+            live_save_config(cfg)
+            st.session_state[LIVE_VERSION_KEY] = st.session_state.get(LIVE_VERSION_KEY, 0) + 1
+            st.success("اتحفظت (من غير كلمة السر).")
+    with t2:
+        if st.button("🧪 اختبر الشركات (عدّ السجلات)", use_container_width=True, key="live_btn_test"):
+            try:
+                st.dataframe(_live_company_test(client, cfg), use_container_width=True, hide_index=True)
+            except OdooError as error:
+                st.error(str(error))
+
+    info = st.session_state.get(LIVE_LAST_INFO_KEY)
+    if info:
+        st.markdown("### 4) آخر سحب")
+        rows = [{"المجموعة": k, "الموديل": v.get("model"), "الصفوف": v.get("rows"), "الإجمالي في Odoo": v.get("total"),
+                 "حقل الشركة": v.get("company_field") or "—", "آخر تحديث": v.get("fetched_at"),
+                 "أعمدة مش موجودة": "، ".join(v.get("missing") or []) or "—",
+                 "ملاحظات": " | ".join(v.get("notes") or []) or "—"} for k, v in info.items()]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+def live_render_sidebar():
+    """زرار تبديل النظام + اختيار الشركات والفترة. بيرجّع True لو اللايف شغّال."""
+    st.session_state.setdefault(LIVE_MODE_KEY, LIVE_MODE_BASIC)
+    mode = st.radio("🧭 النظام", [LIVE_MODE_BASIC, LIVE_MODE_LIVE], key="live_mode_radio",
+                    index=[LIVE_MODE_BASIC, LIVE_MODE_LIVE].index(st.session_state[LIVE_MODE_KEY]))
+    st.session_state[LIVE_MODE_KEY] = mode
+    if mode != LIVE_MODE_LIVE:
+        return False
+    conn = st.session_state.get(LIVE_CONN_KEY)
+    if live_get_client() is not None:
+        st.caption(f"🟢 متصل: {conn.get('name') or conn['login']}")
+    else:
+        st.caption("🔴 غير متصل — افتح «🔌 إعداد Odoo»")
+    st.multiselect("🏢 الشركات", COMPANIES, default=[COMPANIES[0]], key=LIVE_COMPANIES_KEY)
+    choice = st.selectbox("📅 فترة النشاط والسداد", LIVE_RANGE_CHOICES, key=LIVE_RANGE_KEY)
+    if choice == "مخصص":
+        st.date_input("من", key="live_range_from")
+        st.date_input("إلى", key="live_range_to")
+    if st.button("🔄 تحديث من Odoo", use_container_width=True, key="live_sidebar_refresh"):
+        st.session_state[LIVE_VERSION_KEY] = st.session_state.get(LIVE_VERSION_KEY, 0) + 1
+        st.session_state[LIVE_FILES_KEY] = {}
+        st.session_state["_live_df_cache"] = {}
+        st.rerun()
+    st.divider()
+    return True
+
+
 PAGES = {
     "🎯 تصنيف المكالمات": page_classification,
     "📚 الوعود": page_promises,
@@ -15785,8 +16790,12 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
+    _live_on = live_render_sidebar()
+    NAV_PAGES = {"🔌 إعداد Odoo": page_live_setup, **PAGES} if _live_on else PAGES
     selected_page = st.session_state.get("selected_page", DEFAULT_PAGE)
-    for page_label in PAGES:
+    if selected_page not in NAV_PAGES:
+        selected_page = DEFAULT_PAGE
+    for page_label in NAV_PAGES:
         if st.button(
             page_label,
             key=f"sidebar_page_{page_label}",
@@ -15796,4 +16805,4 @@ with st.sidebar:
             st.session_state["selected_page"] = page_label
             st.rerun()
 
-PAGES[selected_page]()
+NAV_PAGES[selected_page]()

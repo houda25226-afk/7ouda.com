@@ -11960,7 +11960,7 @@ def page_distribution():
 
     # ---- حالة المحصل المستقيل ----
     st.markdown("---")
-    st.subheader("1️⃣ رفع المحفظة واختيار المحصل المستقيل")
+    st.subheader("1️⃣ رفع المحفظة واختيار المحصلين المستقيلين")
 
     uploaded = st.file_uploader(
         "📂 ارفع ملف المحفظة (Excel أو CSV)",
@@ -12067,22 +12067,41 @@ def page_distribution():
         st.warning("الملف يحتوي على محصل واحد فقط أو لا يوجد محصلين — لا يمكن التوزيع.")
         return
 
-    resigned = st.selectbox(
-        "👤 اختر المحصل المستقيل (هيتوزع عملاؤه)",
+    resigned_list = st.multiselect(
+        "👤 اختر المحصلين المستقيلين (هيتوزع عملاؤهم) — تقدر تختار أكتر من واحد",
         options=all_collectors,
-        key="dist_resigned_select",
+        key="dist_resigned_multi",
+    )
+    if not resigned_list:
+        st.info("اختار محصل مستقيل واحد على الأقل عشان يبدأ التوزيع.")
+        return
+    if len(all_collectors) - len(resigned_list) < 1:
+        st.warning("كل المحصلين اتحددوا كمستقيلين — لازم يفضل محصل واحد على الأقل يتوزع عليه.")
+        return
+
+    resigned_mask = sales_vals.isin(resigned_list)
+    resigned_df = df.loc[resigned_mask].copy()
+    others = [c for c in all_collectors if c not in set(resigned_list)]
+    resigned = "، ".join(resigned_list)
+
+    _per_resigned = (
+        sales_vals[resigned_mask].value_counts().reindex(resigned_list).fillna(0).astype(int)
+    )
+    st.markdown(
+        f"**عملاء/صفوف المحصلين المستقيلين ({len(resigned_list)}):** {len(resigned_df):,} صف — "
+        + " · ".join(f"{name}: {cnt:,}" for name, cnt in _per_resigned.items())
     )
 
-    resigned_mask = sales_vals == resigned
-    resigned_df = df.loc[resigned_mask].copy()
-    others = [c for c in all_collectors if c != resigned]
-
-    st.markdown(f"**عملاء/صفوف المحصل المستقيل:** {len(resigned_df):,} صف")
+    # لو اتغيّر اختيار المستقيلين، نرجّع المستهدفين = كل الباقي ونصفّر حالة الـ checkboxes
+    _sig = hashlib.md5("|".join(sorted(resigned_list)).encode("utf-8")).hexdigest()[:8]
+    if st.session_state.get("dist_resigned_sig") != _sig:
+        st.session_state["dist_resigned_sig"] = _sig
+        st.session_state["dist_target_collectors"] = list(others)
 
     # ---- اختيار المستهدفين ----
     st.markdown("---")
     st.subheader("2️⃣ المحصلين اللي هيتوزع عليهم")
-    st.caption("حدد من القائمة مين هياخد من عملاء المستقيل. افتراضياً كل الباقي محددين.")
+    st.caption("حدد من القائمة مين هياخد من عملاء المستقيلين. افتراضياً كل الباقي (غير المستقيلين) محددين.")
 
     # checkboxes في شبكة
     if "dist_target_collectors" not in st.session_state:
@@ -12093,10 +12112,14 @@ def page_distribution():
     with b1:
         if st.button("✅ تحديد الكل", key="dist_select_all", use_container_width=True):
             st.session_state["dist_target_collectors"] = list(others)
+            for _i, _n in enumerate(others):
+                st.session_state[f"dist_cb_{_sig}_{_i}_{_n}"] = True
             st.rerun()
     with b2:
         if st.button("⬜ إلغاء الكل", key="dist_select_none", use_container_width=True):
             st.session_state["dist_target_collectors"] = []
+            for _i, _n in enumerate(others):
+                st.session_state[f"dist_cb_{_sig}_{_i}_{_n}"] = False
             st.rerun()
 
     n_cols = 3
@@ -12104,8 +12127,14 @@ def page_distribution():
     selected_targets = []
     for i, name in enumerate(others):
         with cols[i % n_cols]:
-            checked = name in st.session_state.get("dist_target_collectors", others)
-            if st.checkbox(name, value=checked, key=f"dist_cb_{i}_{name}"):
+            _cb_key = f"dist_cb_{_sig}_{i}_{name}"
+            if _cb_key in st.session_state:
+                _is_on = st.checkbox(name, key=_cb_key)
+            else:
+                _is_on = st.checkbox(
+                    name, value=name in st.session_state.get("dist_target_collectors", others), key=_cb_key
+                )
+            if _is_on:
                 selected_targets.append(name)
 
     st.session_state["dist_target_collectors"] = selected_targets
@@ -12288,8 +12317,10 @@ def page_distribution():
         assign_map_norm = {_norm_key(pd.Series([k])).iloc[0]: v for k, v in assign_map.items()}
 
         full_df = df.copy()
-        resigned_mask = full_df[sales_col].astype(str).str.strip() == resigned
+        resigned_mask = full_df[sales_col].astype(str).str.strip().isin(set(resigned_list))
         resigned_idx = full_df.index[resigned_mask]
+        # المستقيل السابق لكل صف (قبل الإسناد) عشان يظهر في التقارير
+        _prev_owner = full_df.loc[resigned_idx, sales_col].astype(str).str.strip().copy()
         keys_on_rows = _norm_key(full_df.loc[resigned_idx, client_key_col])
         mapped = keys_on_rows.map(assign_map_norm)
         unmapped = int(mapped.isna().sum())
@@ -12302,6 +12333,7 @@ def page_distribution():
 
         # المطالبات الموزّعة فقط (بعد الإسناد) — ده المصدر الحقيقي للتحقق
         distributed_df = full_df.loc[resigned_idx].copy()
+        distributed_df["المحصل_المستقيل_السابق"] = _prev_owner.reindex(distributed_df.index).values
         # أعمدة المبلغ على مستوى الصف
         for col in amount_cols:
             if col in distributed_df.columns:
@@ -12380,7 +12412,12 @@ def page_distribution():
             "n_accounts": "عدد الحسابات",
             "n_rows": "عدد المطالبات",
         })
-        detail = detail[["هوية العميل", "المحصّل_الجديد", "المبلغ", "عدد الحسابات", "عدد المطالبات"]]
+        _owner_by_client = (
+            distributed_df.groupby("_client")["المحصل_المستقيل_السابق"]
+            .agg(lambda v: "، ".join(sorted({str(x) for x in v if str(x).strip()})))
+        )
+        detail["المحصل_المستقيل_السابق"] = detail["client_key_norm"].map(_owner_by_client)
+        detail = detail[["هوية العميل", "المحصّل_الجديد", "المحصل_المستقيل_السابق", "المبلغ", "عدد الحسابات", "عدد المطالبات"]]
         detail = detail.sort_values(["المحصّل_الجديد", "المبلغ"], ascending=[True, False]).reset_index(drop=True)
 
         # شيت المطالبات الموزّعة فقط (للتأكد من الأرقام)
@@ -12395,10 +12432,31 @@ def page_distribution():
         rest = [c for c in row_level_export.columns if c not in front and not str(c).startswith("_")]
         row_level_export = row_level_export[front + rest]
 
+        _resigned_summary = (
+            distributed_df.groupby("المحصل_المستقيل_السابق")
+            .agg(
+                **{
+                    "عدد العملاء": ("_client", "nunique"),
+                    "عدد الحسابات": ("_account", "nunique"),
+                    "عدد المطالبات": ("_amt", "count"),
+                    "إجمالي المبلغ": ("_amt", "sum"),
+                }
+            )
+            .reindex(resigned_list)
+            .fillna(0)
+            .reset_index()
+            .rename(columns={"المحصل_المستقيل_السابق": "المحصّل المستقيل", "index": "المحصّل المستقيل"})
+        )
+        for _c in ("عدد العملاء", "عدد الحسابات", "عدد المطالبات"):
+            _resigned_summary[_c] = _resigned_summary[_c].astype(int)
+        _resigned_summary["إجمالي المبلغ"] = _resigned_summary["إجمالي المبلغ"].round(2)
+
         result = {
             "filename": uploaded.name,
             "file_hash": uploaded_file_hash(uploaded),
             "resigned": resigned,
+            "resigned_list": list(resigned_list),
+            "resigned_summary": _resigned_summary,
             "targets": selected_targets,
             "client_key_col": client_key_col,
             "account_key_col": account_key_col,
@@ -12436,17 +12494,27 @@ def _render_distribution_results(result):
     st.subheader("📊 نتائج التوزيع")
 
     resigned = result.get("resigned", "—")
+    resigned_list = result.get("resigned_list") or [resigned]
     n_clients = result.get("n_clients", 0)
     total_amount = result.get("total_amount", 0)
     targets = result.get("targets", [])
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("👤 المحصل المستقيل", resigned)
+    k1.metric(
+        "👤 المحصل المستقيل" if len(resigned_list) == 1 else "👤 المحصلين المستقيلين",
+        resigned if len(resigned_list) == 1 else f"{len(resigned_list)} محصلين",
+    )
+    if len(resigned_list) > 1:
+        k1.caption(resigned)
     k2.metric("👥 عدد العملاء الموزعين", f"{n_clients:,}")
     k3.metric("💰 إجمالي المبالغ", f"{total_amount:,.0f}")
     k4.metric("🎯 عدد المحصلين المستهدفين", f"{len(targets)}")
 
     summary = result.get("summary")
+    resigned_summary = result.get("resigned_summary")
+    if resigned_summary is not None and len(resigned_list) > 1:
+        st.markdown("#### 🚪 اللي اتوزع من كل مستقيل")
+        st.dataframe(resigned_summary, use_container_width=True, hide_index=True)
     # حساب وعرض الفروقات الفعلية (أهم مقياس لجودة التوزيع)
     if summary is not None and not summary.empty and len(summary) > 1:
         amt_spread = float(summary["إجمالي المبلغ"].max() - summary["إجمالي المبلغ"].min())
@@ -12532,6 +12600,7 @@ def _render_distribution_results(result):
 
     # تحميل
     full_df = result.get("full_df")
+    _file_tag = resigned_list[0] if len(resigned_list) == 1 else f"{resigned_list[0]}_و{len(resigned_list) - 1}_آخرين"
     if full_df is not None:
         st.markdown("#### ⬇️ تحميل النتائج")
         d1, d2 = st.columns(2)
@@ -12540,6 +12609,8 @@ def _render_distribution_results(result):
             with pd.ExcelWriter(buf, engine="openpyxl") as writer:
                 if summary is not None:
                     summary.to_excel(writer, index=False, sheet_name="ملخص_التوزيع")
+                if resigned_summary is not None:
+                    resigned_summary.to_excel(writer, index=False, sheet_name="ملخص_المستقيلين")
                 if state_matrix is not None and not state_matrix.empty:
                     state_matrix.to_excel(writer, index=False, sheet_name="توزيع_الحالات")
                 row_level = result.get("row_level_export")
@@ -12551,7 +12622,7 @@ def _render_distribution_results(result):
             st.download_button(
                 "📥 تحميل المحفظة الكاملة بعد التوزيع",
                 data=buf.getvalue(),
-                file_name=f"محفظة_بعد_توزيع_{resigned}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                file_name=f"محفظة_بعد_توزيع_{_file_tag}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 type="primary",
@@ -12570,7 +12641,7 @@ def _render_distribution_results(result):
             st.download_button(
                 "📥 تحميل تقرير الإسناد فقط",
                 data=buf2.getvalue(),
-                file_name=f"تقرير_توزيع_{resigned}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                file_name=f"تقرير_توزيع_{_file_tag}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dist_dl_report",

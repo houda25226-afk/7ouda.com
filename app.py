@@ -12701,13 +12701,14 @@ def _rotation_client_table(work, participants, state_used, selected_states, elig
     return clients
 
 
-def _rotation_assign(eligible, collectors, loads0, state_matrix=None):
+def _rotation_assign(eligible, collectors, loads0, state_matrix=None, equalize=None, out_matrix=None):
     """يوزّع العملاء المؤهلين على المحصلين.
 
     - ممنوع محصل ياخد عميل كان عنده قبل كده.
     - كل عميل بيروح لمحصل واحد (العميل وحدة واحدة).
-    - الهدف: أقل انحراف عن المتوسط في (عدد العملاء، عدد الحسابات، إجمالي المبلغ)
-      وكمان في عدد مطالبات كل حالة لو اتبعتت state_matrix (عدد العملاء × عدد الحالات).
+    - الأعمدة المقاسة: (عدد العملاء، عدد الحسابات، إجمالي المبلغ) + عدد مطالبات كل حالة (لو state_matrix).
+    - equalize: قائمة True/False لكل عمود — True = المستهدف متوسط كل المحصلين (مساواة)،
+      False = المستهدف إن كل محصل يستلم قد اللي خرج منه (الداخل = الخارج) من out_matrix.
     يرجّع (assign, loads) — assign[i] = رقم المحصل أو -1 لو مفيش محصل مسموح.
     """
     k = len(collectors)
@@ -12725,20 +12726,34 @@ def _rotation_assign(eligible, collectors, loads0, state_matrix=None):
         n_states = state_matrix.shape[1]
         columns.extend(state_matrix.T)
     V = np.column_stack(columns)
+    D = V.shape[1]
     # وزن الحالات: مجموعها مش بيزيد عن وزن (العملاء + الحسابات + المبلغ) عشان الحالات الكتير ما تطغاش
-    weights = np.ones(V.shape[1])
+    weights = np.ones(D)
     if n_states:
         weights[3:] = min(1.0, 3.0 / n_states)
-    loads = np.array(loads0, dtype=float).reshape(k, V.shape[1]).copy()
-    target = (V.sum(axis=0) + loads.sum(axis=0)) / k
-    scale = np.where(target > 0, target, 1.0)
+    loads = np.array(loads0, dtype=float).reshape(k, D).copy()
+
+    if equalize is None:
+        equalize = [True] * D
+    equalize = np.asarray(list(equalize), dtype=bool).reshape(D)
+    supply = V.sum(axis=0)
+    target = np.tile((supply + loads.sum(axis=0)) / k, (k, 1))  # مساواة: نفس المتوسط للكل
+    if out_matrix is not None and not equalize.all():
+        out = np.asarray(out_matrix, dtype=float).reshape(k, D).copy()
+        tot_out = out.sum(axis=0)
+        # نظبط مجموع "الخارج" على مجموع المعروض فعلاً (عميل عنده أكتر من محصل سابق بيتعدّ مرة)
+        out = out * np.where(tot_out > 0, supply / np.where(tot_out > 0, tot_out, 1.0), 0.0)
+        match = loads + out  # الداخل = الخارج (+ اللي فضل عنده لو مساواة المحفظة النهائية)
+        target[:, ~equalize] = match[:, ~equalize]
+    scale = np.where(target.mean(axis=0) > 0, target.mean(axis=0), 1.0)
 
     forbidden = []
     for prev in eligible["prev"]:
         forbidden.append([idx[p] for p in prev if p in idx])
 
-    def cost(L):
-        return ((((L - target) / scale) ** 2) * weights).sum(axis=-1)
+    def cost(L, rows=None):
+        T = target if rows is None else target[rows]
+        return ((((L - T) / scale) ** 2) * weights).sum(axis=-1)
 
     # الأكبر مبلغًا الأول (ثم الأكثر حسابات) — أفضل لتوازن المبالغ
     order = np.lexsort((-V[:, 1], -V[:, 2]))
@@ -12755,7 +12770,7 @@ def _rotation_assign(eligible, collectors, loads0, state_matrix=None):
             continue
         assign[i] = j
         loads[j] += v
-        cur[j] = cost(loads[j])
+        cur[j] = cost(loads[j], j)
 
     # تحسين محلي: نقل عميل لمحصل تاني لو ده بيقلل الانحراف الكلي
     for _ in range(ROTATION_MAX_PASSES):
@@ -12765,7 +12780,7 @@ def _rotation_assign(eligible, collectors, loads0, state_matrix=None):
             if s < 0:
                 continue
             v = V[i]
-            remove_delta = cost(loads[s] - v) - cur[s]
+            remove_delta = cost(loads[s] - v, s) - cur[s]
             total = remove_delta + (cost(loads + v) - cur)
             total[s] = np.inf
             if forbidden[i]:
@@ -12774,8 +12789,8 @@ def _rotation_assign(eligible, collectors, loads0, state_matrix=None):
             if total[j] < -1e-9:
                 loads[s] -= v
                 loads[j] += v
-                cur[s] = cost(loads[s])
-                cur[j] = cost(loads[j])
+                cur[s] = cost(loads[s], s)
+                cur[j] = cost(loads[j], j)
                 assign[i] = j
                 moved += 1
         if not moved:
@@ -12810,7 +12825,7 @@ def _rotation_prepare_work(df, sales_col, client_col, account_col, amount_cols, 
 def _run_rotation(
     df, sales_col, client_col, account_col, amount_cols, state_col,
     participants, selected_states, eligibility_mode, balance_mode, filename,
-    balance_states=False,
+    balance_states=False, eq_clients=False, eq_accounts=False, eq_amounts=False,
 ):
     participants = list(participants)
     work, blank_count = _rotation_prepare_work(
@@ -12819,8 +12834,11 @@ def _run_rotation(
     state_used = bool(state_col)
     clients = _rotation_client_table(work, participants, state_used, selected_states, eligibility_mode)
     eligible = clients[clients["eligible"]].copy()
-    use_states = bool(balance_states and state_used and selected_states)
+    # الحالات دايمًا داخلة في الحساب (لو فيه عمود حالات): مساواة لو العلامة متفعّلة، وإلا الداخل = الخارج
+    use_states = bool(state_used and selected_states)
     states_list = list(selected_states) if use_states else []
+    eq_states = bool(balance_states and use_states)
+    equalize_flags = [bool(eq_clients), bool(eq_accounts), bool(eq_amounts)] + [eq_states] * len(states_list)
 
     result = {
         "filename": filename,
@@ -12829,7 +12847,9 @@ def _run_rotation(
         "selected_states": list(selected_states) if state_used else [],
         "eligibility_mode": eligibility_mode,
         "balance_mode": balance_mode,
-        "balance_states": use_states,
+        "balance_states": eq_states,
+        "equalize": {"clients": bool(eq_clients), "accounts": bool(eq_accounts),
+                     "amounts": bool(eq_amounts), "states": eq_states},
         "blank_clients": blank_count,
         "clients_in_selection": int(clients["any_selected"].sum()),
         "mixed_clients": int((clients["eligible"] & clients["mixed_states"]).sum()),
@@ -12871,7 +12891,24 @@ def _run_rotation(
         if kept_state is not None:
             loads0[:, 3:] = kept_state.to_numpy(dtype=float)
 
-    assign, _ = _rotation_assign(eligible, participants, loads0, state_matrix=state_matrix)
+    # "الخارج" من كل محصل (العملاء المؤهلين للتدوير) — مستهدف الداخل = الخارج للأعمدة غير المتساوية
+    elig_rows = work[work["_client"].isin(eligible.index)]
+    out_matrix = np.zeros((k, 3 + n_state_dims))
+    out_matrix[:, 0] = elig_rows.groupby("_sales")["_client"].nunique().reindex(participants).fillna(0).to_numpy(dtype=float)
+    out_matrix[:, 1] = elig_rows.groupby("_sales")["_account"].nunique().reindex(participants).fillna(0).to_numpy(dtype=float)
+    out_matrix[:, 2] = elig_rows.groupby("_sales")["_amt"].sum().reindex(participants).fillna(0).to_numpy(dtype=float)
+    out_states_df = None
+    if states_list:
+        out_states_df = (
+            pd.crosstab(elig_rows["_sales"], elig_rows["_state"])
+            .reindex(index=participants, columns=states_list, fill_value=0).fillna(0)
+        )
+        out_matrix[:, 3:] = out_states_df.to_numpy(dtype=float)
+
+    assign, _ = _rotation_assign(
+        eligible, participants, loads0, state_matrix=state_matrix,
+        equalize=equalize_flags, out_matrix=out_matrix,
+    )
     eligible["new_collector"] = [participants[a] if a >= 0 else None for a in assign]
     assigned = eligible[eligible["new_collector"].notna()].copy()
     unassigned = eligible[eligible["new_collector"].isna()].copy()
@@ -12923,12 +12960,17 @@ def _run_rotation(
 
     basis = final if balance_mode == "final" else recv
     tgt = basis.sum() / k
+    eq_map = {"clients": bool(eq_clients), "accounts": bool(eq_accounts), "amount": bool(eq_amounts)}
+    base_hold = kept_stats if balance_mode == "final" else None
     balance_rows = []
     for name in participants:
         row = {"المحصّل": name}
         for label, col in (("عملاء", "clients"), ("حسابات", "accounts"), ("مبلغ", "amount")):
             actual = float(basis.loc[name, col])
-            target_v = float(tgt[col])
+            if eq_map[col]:
+                target_v = float(tgt[col])  # مساواة: متوسط كل المحصلين
+            else:  # الداخل = الخارج
+                target_v = float(given.loc[name, col]) + (float(base_hold.loc[name, col]) if base_hold is not None else 0.0)
             row[f"مستهدف {label}"] = round(target_v, 2)
             row[f"فعلي {label}"] = round(actual, 2)
             row[f"فرق {label} %"] = round((actual - target_v) / target_v * 100, 1) if target_v > 0 else 0.0
@@ -12950,7 +12992,11 @@ def _run_rotation(
         for name in participants:
             for state_name in states_list:
                 actual_s = float(basis_state.loc[name, state_name])
-                target_s = float(tgt_state[state_name])
+                if eq_states:
+                    target_s = float(tgt_state[state_name])
+                else:  # الداخل = الخارج
+                    target_s = float(out_states_df.loc[name, state_name]) + (
+                        float(kept_state.loc[name, state_name]) if balance_mode == "final" else 0.0)
                 state_rows.append({
                     "المحصّل": name,
                     "الحالة": state_name,
@@ -13039,13 +13085,18 @@ def _run_rotation(
 def _render_rotation_results(result):
     st.markdown("---")
     st.subheader("📊 نتيجة التدوير")
-    mode_txt = (
-        "مساواة المدوَّر فقط" if result.get("balance_mode") == "pool" else "مساواة المحفظة النهائية"
-    )
+    eq = result.get("equalize") or {}
+    eq_names = [n for n, key in (("العملاء", "clients"), ("الحسابات", "accounts"),
+                                 ("المبالغ", "amounts"), ("الحالات", "states")) if eq.get(key)]
+    if eq_names:
+        base = "المدوَّر فقط" if result.get("balance_mode") == "pool" else "المحفظة النهائية"
+        mode_txt = f"مساواة {' + '.join(eq_names)} ({base}) والباقي الداخل = الخارج"
+    else:
+        mode_txt = "الداخل = الخارج لكل محصل"
     states_txt = "، ".join(result.get("selected_states") or []) or "كل الحالات"
     st.caption(
         f"الملف: **{result.get('filename', '—')}** · الحالات: **{states_txt}** · "
-        f"الموازنة: **{mode_txt}** · مساواة الحالات: **{'نعم' if result.get('balance_states') else 'لا'}** · "
+        f"الموازنة: **{mode_txt}** · "
         f"عدد المحصلين المشاركين: **{len(result.get('participants', []))}**"
     )
 
@@ -13310,23 +13361,33 @@ def page_rotation():
     )
     eligibility_mode = next(k for k, v in mode_labels.items() if v == elig_choice)
 
-    balance_labels = {
-        "pool": "⚖️ مساواة المدوَّر فقط: كل محصل يستلم نفس العملاء/الحسابات/المبالغ",
-        "final": "⚖️ مساواة المحفظة النهائية: (اللي فضل عنده + اللي استلمه) متساوي بين المحصلين",
-    }
-    bal_choice = st.radio(
-        "طريقة المساواة", options=list(balance_labels.values()), index=0, key="rot_balance_mode",
+    st.markdown("**⚖️ المساواة بين المحصلين**")
+    st.caption(
+        "من غير ما تعلّم حاجة: كل محصل بيستلم **قد اللي خرج منه** (عملاء / حسابات / مبالغ / حالات). "
+        "علّم اللي عايز تساويه بين كل المحصلين، والباقي يفضل الداخل = الخارج."
     )
-    balance_mode = next(k for k, v in balance_labels.items() if v == bal_choice)
-
+    eq_cols = st.columns(4)
+    eq_clients = eq_cols[0].checkbox("🧍 مساواة العملاء", value=False, key="rot_eq_clients")
+    eq_accounts = eq_cols[1].checkbox("🏦 مساواة الحسابات", value=False, key="rot_eq_accounts")
+    eq_amounts = eq_cols[2].checkbox("💰 مساواة المبالغ", value=False, key="rot_eq_amounts")
     balance_states = False
     if state_col:
-        balance_states = st.checkbox(
-            "🏷️ ساوي توزيع الحالات كمان (كل محصل ياخد نفس عدد كل حالة تقريبًا)",
-            value=True,
-            key="rot_balance_states",
-            help="بيوازن عدد مطالبات كل حالة من الحالات المختارة بين المحصلين، مع العملاء والحسابات والمبالغ.",
+        balance_states = eq_cols[3].checkbox(
+            "🏷️ مساواة الحالات", value=False, key="rot_balance_states",
+            help="كل محصل ياخد نفس عدد كل حالة من الحالات المختارة تقريبًا.",
         )
+
+    balance_mode = "pool"
+    if eq_clients or eq_accounts or eq_amounts or balance_states:
+        balance_labels = {
+            "pool": "⚖️ مساواة المدوَّر فقط: كل محصل يستلم نفس القدر",
+            "final": "⚖️ مساواة المحفظة النهائية: (اللي فضل عنده + اللي استلمه) متساوي بين المحصلين",
+        }
+        bal_choice = st.radio(
+            "طريقة المساواة (للحاجات المتعلّمة)", options=list(balance_labels.values()), index=0,
+            key="rot_balance_mode",
+        )
+        balance_mode = next(k for k, v in balance_labels.items() if v == bal_choice)
 
     # ---- معاينة قبل التشغيل ----
     work_prev, _ = _rotation_prepare_work(df, sales_col, client_col, account_col, amount_cols, state_col)
@@ -13349,7 +13410,8 @@ def page_rotation():
             st.session_state[ROTATION_RESULT_KEY] = _run_rotation(
                 df, sales_col, client_col, account_col, amount_cols, state_col,
                 participants, selected_states, eligibility_mode, balance_mode, uploaded.name,
-                balance_states=balance_states,
+                balance_states=balance_states, eq_clients=eq_clients,
+                eq_accounts=eq_accounts, eq_amounts=eq_amounts,
             )
 
     cached = st.session_state.get(ROTATION_RESULT_KEY)

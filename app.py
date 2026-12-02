@@ -13797,11 +13797,475 @@ def render_performance_section(df, sales_col, time_col, source_name):
     st.divider()
 
 
+# ==========================================================
+# 📥 تصدير شارتات "داش بورد" كشيت إكسيل — شارتات إكسيل أصلية (قابلة للتعديل)
+#    بنفس هيئة الكروت الداكنة (خلفية كحلي + أخضر نعناعي/أخضر)
+# ==========================================================
+XL_CARD_BG = "0D1526"     # خلفية الكارت
+XL_GRID = "2A3550"        # خطوط الشبكة
+XL_TEXT = "FFFFFF"        # نص أساسي
+XL_TEXT_DIM = "D5DDEB"    # نص المحاور
+XL_LIGHT = "8FF5CE"       # أخضر نعناعي فاتح (إجمالي)
+XL_GREEN = "12B76A"       # أخضر (ناجحة)
+XL_DEEP = "0E9F5B"        # أخضر أغمق (نهاية التدرج)
+XL_GOLD = "E0A526"
+XL_GRAY = "7C8DA0"
+XL_FONT = "Arial"
+XL_COL_W = 18.0           # عرض الشارت (سم)
+XL_GAP = 0.6              # فراغ بين الكارتين (سم)
+XL_CM_PER_ROW = 0.529     # ارتفاع الصف الافتراضي (سم)
+XL_CM_PER_COL = 1.693     # عرض العمود الافتراضي (سم)
+
+
+def _xl_hex_blend(c1, c2, t):
+    a = [int(c1[i:i + 2], 16) for i in (0, 2, 4)]
+    b = [int(c2[i:i + 2], 16) for i in (0, 2, 4)]
+    return "".join(f"{round(x + (y - x) * t):02X}" for x, y in zip(a, b))
+
+
+def _xl_char_props(size=1000, bold=False, color=XL_TEXT):
+    from openpyxl.drawing.text import CharacterProperties, Font as DFont
+    return CharacterProperties(
+        sz=size, b=bold, solidFill=color,
+        latin=DFont(typeface=XL_FONT), cs=DFont(typeface=XL_FONT),
+    )
+
+
+def _xl_rich(size=1000, bold=False, color=XL_TEXT, rot=None):
+    """خصائص نص (لمحاور/ليجند/داتا ليبل)."""
+    from openpyxl.chart.text import RichText
+    from openpyxl.drawing.text import Paragraph, ParagraphProperties, RichTextProperties
+    cp = _xl_char_props(size, bold, color)
+    body = RichTextProperties(rot=rot, vert="horz") if rot is not None else RichTextProperties()
+    return RichText(bodyPr=body, p=[Paragraph(pPr=ParagraphProperties(defRPr=cp), endParaRPr=cp)])
+
+
+def _xl_title(text, size=1500, bold=True, color=XL_TEXT):
+    from openpyxl.chart.title import Title
+    from openpyxl.chart.text import Text, RichText
+    from openpyxl.drawing.text import Paragraph, ParagraphProperties, RegularTextRun
+    cp = _xl_char_props(size, bold, color)
+    para = Paragraph(pPr=ParagraphProperties(defRPr=cp), r=[RegularTextRun(rPr=cp, t=str(text))])
+    return Title(tx=Text(rich=RichText(p=[para])), overlay=False)
+
+
+def _xl_card(ch, title, width, height, legend="t"):
+    """كارت داكن حوالين الشارت + عنوان + ليجند."""
+    from openpyxl.chart.shapes import GraphicalProperties
+    from openpyxl.drawing.line import LineProperties
+    ch.title = _xl_title(title)
+    ch.width, ch.height = width, height
+    ch.roundedCorners = True
+    ch.graphical_properties = GraphicalProperties(solidFill=XL_CARD_BG, ln=LineProperties(noFill=True))
+    ch.plot_area.graphicalProperties = GraphicalProperties(noFill=True, ln=LineProperties(noFill=True))
+    if legend:
+        ch.legend.position = legend
+        ch.legend.overlay = False
+        ch.legend.txPr = _xl_rich(1100, True, XL_TEXT)
+    else:
+        ch.legend = None
+
+
+def _xl_axes(ch, cat_rot=None, val_title=None, val_min=None, val_max=None, grid=True, cat_reversed=False):
+    from openpyxl.chart.axis import ChartLines
+    from openpyxl.chart.shapes import GraphicalProperties
+    from openpyxl.drawing.line import LineProperties
+    for ax in (ch.x_axis, ch.y_axis):
+        ax.delete = False
+        ax.txPr = _xl_rich(1000, True, XL_TEXT_DIM)
+        ax.graphicalProperties = GraphicalProperties(ln=LineProperties(solidFill=XL_GRID))
+    ch.x_axis.majorGridlines = None
+    ch.x_axis.title = None
+    if cat_rot is not None:
+        ch.x_axis.txPr = _xl_rich(1000, True, XL_TEXT_DIM, rot=cat_rot)
+    if grid:
+        ch.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(ln=LineProperties(solidFill=XL_GRID, w=9525)))
+    else:
+        ch.y_axis.majorGridlines = None
+    if val_title:
+        ch.y_axis.title = _xl_title(val_title, size=1100, bold=True, color=XL_TEXT_DIM)
+    if val_min is not None:
+        ch.y_axis.scaling.min = val_min
+    if val_max is not None:
+        ch.y_axis.scaling.max = val_max
+    if cat_reversed:  # أول عنصر فوق + محور القيم يفضل تحت
+        ch.x_axis.scaling.orientation = "maxMin"
+        ch.y_axis.crosses = "max"
+    ch.y_axis.number_format = "General"
+
+
+def _xl_labels(series, fmt=None, position="outEnd", size=1000):
+    from openpyxl.chart.label import DataLabelList
+    d = DataLabelList()
+    d.showVal = True
+    d.showSerName = False
+    d.showCatName = False
+    d.showLegendKey = False
+    d.showPercent = False
+    if position:
+        d.position = position
+    if fmt:
+        d.numFmt = fmt
+    d.txPr = _xl_rich(size, True, XL_TEXT)
+    series.dLbls = d
+
+
+def _xl_fill(series, color):
+    from openpyxl.drawing.line import LineProperties
+    series.graphicalProperties.solidFill = color
+    series.graphicalProperties.line = LineProperties(noFill=True)
+    series.invertIfNegative = False
+
+
+def _xl_point_colors(series, colors):
+    from openpyxl.chart.marker import DataPoint
+    from openpyxl.drawing.line import LineProperties
+    for i, color in enumerate(colors):
+        pt = DataPoint(idx=i)
+        pt.graphicalProperties.solidFill = color
+        pt.graphicalProperties.line = LineProperties(noFill=True)
+        series.dPt.append(pt)
+
+
+def build_dashboard_charts_excel(agent, work, sales_col, time_col, period_title,
+                                 no_answer_table=None, success_col="_success"):
+    """بيبني ملف إكسيل: شيت «الشارتات» (شارتات إكسيل أصلية بنفس هيئة الداش بورد) + شيت «بيانات الشارتات».
+
+    agent: جدول build_agent_activity — work: الإفادات (فيها عمود التوصل/الجنسية وعمود _success 0/1/bool).
+    """
+    from openpyxl import Workbook
+    from openpyxl.chart import BarChart, DoughnutChart, Reference
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "الشارتات"
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.zoomScale = 85
+    wd = wb.create_sheet("بيانات الشارتات")
+    wd.sheet_view.rightToLeft = True
+
+    head_fill = PatternFill("solid", fgColor=XL_CARD_BG)
+    head_font = Font(bold=True, color="FFFFFF", name=XL_FONT)
+    cursor = [1]
+
+    def put_table(title, headers, rows, formats=None):
+        """بيكتب جدول في شيت البيانات ويرجّع (صف العناوين، آخر صف)."""
+        r0 = cursor[0]
+        wd.cell(row=r0, column=1, value=title).font = Font(bold=True, size=12, name=XL_FONT)
+        hr = r0 + 1
+        for j, h in enumerate(headers, 1):
+            c = wd.cell(row=hr, column=j, value=h)
+            c.fill, c.font = head_fill, head_font
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for i, row in enumerate(rows, 1):
+            for j, v in enumerate(row, 1):
+                c = wd.cell(row=hr + i, column=j, value=v)
+                if formats and formats.get(j):
+                    c.number_format = formats[j]
+        last = hr + len(rows)
+        cursor[0] = last + 3
+        return hr, last
+
+    def ref(col, hr, last, titles=True):
+        return Reference(wd, min_col=col, min_row=hr if titles else hr + 1, max_row=last)
+
+    # ---------------- تجهيز الجداول ----------------
+    a = agent.sort_values("ناجحة", ascending=False).reset_index(drop=True)
+    names = [str(n) for n in a["المحصّل"]]
+    total = [int(x) for x in a["إجمالي المكالمات"]]
+    succ = [int(x) for x in a["ناجحة"]]
+    fail = [t - s for t, s in zip(total, succ)]
+    rate = [round(s / t * 100, 1) if t else 0.0 for s, t in zip(succ, total)]
+    n_agents = len(names)
+
+    hdr_a, last_a = put_table(
+        "إجمالي المكالمات والناجحة لكل محصّل",
+        ["المحصّل", "إجمالي المكالمات", "المكالمات الناجحة", "المكالمات غير الناجحة", "نسبة النجاح (%)"],
+        [[n, t, s, f, r] for n, t, s, f, r in zip(names, total, succ, fail, rate)], {5: "0.0"},
+    )
+    by_rate = sorted(zip(names, rate), key=lambda x: -x[1])
+    hdr_r, last_r = put_table("نسبة نجاح كل محصّل (مرتبة)", ["المحصّل", "نسبة النجاح (%)"],
+                              [[n, r] for n, r in by_rate], {2: '0.0"%"'})
+
+    dur_key = "متوسط مدة المكالمة (دقيقة)"
+    dur_rows = []
+    if dur_key in a.columns:
+        dur_rows = sorted(((str(n), float(v)) for n, v in zip(a["المحصّل"], a[dur_key])), key=lambda x: -x[1])
+    if dur_rows and max(v for _, v in dur_rows) <= 0:
+        dur_rows = []
+    hdr_d = last_d = None
+    if dur_rows:
+        hdr_d, last_d = put_table("متوسط مدة المكالمات (دقيقة)", ["المحصّل", dur_key], [[n, v] for n, v in dur_rows], {2: "0.0"})
+
+    na_rows = []
+    if no_answer_table is not None and len(no_answer_table):
+        na = no_answer_table.sort_values(NO_ANSWER_TOTAL_COL, ascending=False)
+        na_rows = [[str(r["المحصّل"]), int(r["إجمالي المكالمات"]), int(r[NO_ANSWER_TOTAL_COL]), float(r[NO_ANSWER_PCT_COL])]
+                   for _, r in na.iterrows()]
+    hdr_n = last_n = None
+    if na_rows:
+        hdr_n, last_n = put_table("إفادات عدم الرد (لا يرد / مغلق)",
+                                  ["المحصّل", "إجمالي المكالمات", "إفادات عدم الرد", "نسبتها من إجمالي المكالمات (%)"],
+                                  na_rows, {4: "0.0"})
+
+    # التوصل للعميل
+    reach = None
+    if REACH_COL in work.columns:
+        vc = work[REACH_COL].value_counts()
+        reach = [[REACH_YES, int(vc.get(REACH_YES, 0))], [REACH_NO, int(vc.get(REACH_NO, 0))]]
+    hdr_re = last_re = hdr_rs = last_rs = hdr_ra = last_ra = None
+    ra_cols = []
+    if reach and sum(v for _, v in reach) > 0:
+        hdr_re, last_re = put_table("التوصل للعميل", ["الحالة", "العدد"], reach)
+        no_mask = work[REACH_COL] == REACH_NO
+        if REACH_DETAIL_COL in work.columns:
+            reasons = work.loc[no_mask, REACH_DETAIL_COL].replace("", pd.NA).dropna().value_counts()
+            if not reasons.empty:
+                hdr_rs, last_rs = put_table("أسباب عدم التوصل", ["السبب", "عدد الإفادات"],
+                                            [[str(k), int(v)] for k, v in reasons.items()])
+        ct = pd.crosstab(work[sales_col].astype(str).str.strip(), work[REACH_COL])
+        ra_cols = [c for c in (REACH_YES, REACH_NO) if c in ct.columns]
+        if ra_cols:
+            ct = ct[ra_cols].loc[ct[ra_cols].sum(axis=1).sort_values(ascending=False).index]
+            hdr_ra, last_ra = put_table("التوصل للعميل لكل محصّل", ["المحصّل"] + ra_cols,
+                                        [[str(i)] + [int(ct.loc[i, c]) for c in ra_cols] for i in ct.index])
+
+    # الجنسية
+    hdr_nt = last_nt = hdr_ns = last_ns = hdr_na = last_na = None
+    nat_labels, nat_cols = [], []
+    if NATIONALITY_COL in work.columns:
+        order = [NATIONALITY_SA, NATIONALITY_FOREIGN, NATIONALITY_UNKNOWN]
+        nc = work[NATIONALITY_COL].value_counts()
+        nat_labels = [n for n in order if nc.get(n, 0) > 0]
+        if nat_labels:
+            hdr_nt, last_nt = put_table("توزيع الإفادات حسب الجنسية", ["الجنسية", "العدد"],
+                                        [[n, int(nc[n])] for n in nat_labels])
+            grp = work.groupby(NATIONALITY_COL).agg(t=(success_col, "size"), s=(success_col, "sum")).reindex(nat_labels)
+            hdr_ns, last_ns = put_table("الإفادات والناجحة حسب الجنسية", ["الجنسية", "إجمالي الإفادات", "الناجحة"],
+                                        [[n, int(grp.loc[n, "t"]), int(grp.loc[n, "s"])] for n in nat_labels])
+            ct = pd.crosstab(work[sales_col].astype(str).str.strip(), work[NATIONALITY_COL])
+            nat_cols = [c for c in order if c in ct.columns]
+            ct = ct[nat_cols].loc[ct[nat_cols].sum(axis=1).sort_values(ascending=False).index]
+            hdr_na, last_na = put_table("جنسية العملاء لكل محصّل", ["المحصّل"] + nat_cols,
+                                        [[str(i)] + [int(ct.loc[i, c]) for c in nat_cols] for i in ct.index])
+
+    # النشاط الساعي (كل المحصّلين)
+    hdr_h = last_h = None
+    if time_col and time_col in work.columns:
+        t = pd.to_datetime(work[time_col], errors="coerce")
+        w2 = work.assign(_hr=t.dt.hour).dropna(subset=["_hr"])
+        if not w2.empty:
+            hmin, hmax = int(w2["_hr"].min()), int(w2["_hr"].max())
+            hourly = (w2.groupby("_hr").agg(c=(success_col, "size"), s=(success_col, "sum"))
+                      .reindex(range(hmin, hmax + 1), fill_value=0).astype(int))
+            hdr_h, last_h = put_table("النشاط الساعي (كل المحصّلين)", ["الساعة", "مغطاة (إجمالي المكالمات)", "ناجحة"],
+                                      [[f"{h}:00", int(r["c"]), int(r["s"])] for h, r in hourly.iterrows()])
+
+    wd.column_dimensions["A"].width = 38
+    for col in "BCDEFG":
+        wd.column_dimensions[col].width = 20
+
+    # ---------------- بناء الشارتات ----------------
+    W = XL_COL_W
+    FULL = XL_COL_W * 2 + XL_GAP
+    RIGHT_COL = int(round((XL_COL_W + XL_GAP) / XL_CM_PER_COL)) + 1  # عمود بداية الكارت الشمال/اليمين
+    y = [5]
+
+    def anchor_col(side):
+        return "A" if side == 0 else get_column_letter(RIGHT_COL)
+
+    def place(chart, side, row):
+        ws.add_chart(chart, f"{anchor_col(side)}{row}")
+
+    def advance(height_cm):
+        y[0] += int(height_cm / XL_CM_PER_ROW) + 3
+
+    def bar_col(title, hdr, last, cols, colors, height, rot=-2700000, stacked=False, width=W,
+                val_title="عدد المكالمات", labels=True, legend="t"):
+        ch = BarChart()
+        ch.type = "col"
+        ch.grouping = "stacked" if stacked else "clustered"
+        if stacked:
+            ch.overlap = 100
+        else:
+            ch.gapWidth = 60
+        for c in cols:
+            ch.add_data(ref(c, hdr, last), titles_from_data=True)
+        ch.set_categories(ref(1, hdr, last, titles=False))
+        for s, color in zip(ch.series, colors):
+            _xl_fill(s, color)
+            if labels:
+                _xl_labels(s, position=("ctr" if stacked else "outEnd"))
+        _xl_card(ch, title, width, height, legend=legend)
+        _xl_axes(ch, cat_rot=rot, val_title=val_title, val_min=0)
+        return ch
+
+    def bar_h(title, hdr, last, col, height, fmt=None, gradient=False, color=XL_LIGHT, val_title=None,
+              val_max=None, label_fmt=None):
+        ch = BarChart()
+        ch.type = "bar"
+        ch.grouping = "clustered"
+        ch.gapWidth = 35
+        ch.add_data(ref(col, hdr, last), titles_from_data=True)
+        ch.set_categories(ref(1, hdr, last, titles=False))
+        s = ch.series[0]
+        _xl_fill(s, color)
+        if gradient:
+            n = last - hdr
+            _xl_point_colors(s, [_xl_hex_blend(XL_LIGHT, XL_DEEP, i / max(n - 1, 1)) for i in range(n)])
+        _xl_labels(s, fmt=label_fmt, position="outEnd")
+        _xl_card(ch, title, W, height, legend=None)
+        _xl_axes(ch, val_title=val_title, val_min=0, val_max=val_max, grid=False, cat_reversed=True)
+        return ch
+
+    def donut(title, hdr, last, colors, height):
+        from openpyxl.chart.label import DataLabelList
+        from openpyxl.drawing.line import LineProperties
+        ch = DoughnutChart()
+        ch.holeSize = 55
+        ch.add_data(ref(2, hdr, last), titles_from_data=True)
+        ch.set_categories(ref(1, hdr, last, titles=False))
+        s = ch.series[0]
+        _xl_point_colors(s, colors)
+        for pt in s.dPt:
+            pt.graphicalProperties.line = LineProperties(solidFill=XL_CARD_BG, w=19050)
+        d = DataLabelList()
+        d.showPercent = True
+        d.showVal = False
+        d.showCatName = False
+        d.showSerName = False
+        d.showLegendKey = False
+        d.txPr = _xl_rich(1200, True, XL_TEXT)
+        s.dLbls = d
+        _xl_card(ch, title, W, height, legend="b")
+        return ch
+
+    # ---- عنوان الشيت + KPI ----
+    total_calls = int(len(work))
+    total_succ = int(work[success_col].sum()) if success_col in work.columns else sum(succ)
+    ws["A1"] = f"🖥️ داش بورد — {period_title}"
+    ws["A1"].font = Font(bold=True, size=20, name=XL_FONT, color=XL_CARD_BG)
+    ws["A2"] = (f"إجمالي المكالمات: {total_calls:,}   |   الناجحة: {total_succ:,}   |   "
+                f"عدد المحصّلين: {n_agents:,}   |   نسبة النجاح: "
+                f"{(total_succ / total_calls * 100 if total_calls else 0):.1f}%")
+    ws["A2"].font = Font(size=12, name=XL_FONT, color="475569")
+    ws.row_dimensions[1].height = 32
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=22)
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=22)
+    for _c in ("A1", "A2"):
+        ws[_c].alignment = Alignment(horizontal="right", vertical="center", readingOrder=2)
+    from openpyxl.worksheet.properties import PageSetupProperties
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.column_dimensions["A"].width = 8.43
+
+    pair_h = max(11.5, round(n_agents * 0.75 + 4.5, 1))
+
+    # 1) إجمالي المكالمات والناجحة  |  نسبة نجاح كل محصّل
+    col_h = 11.5
+    c1 = bar_col(f"📞 إجمالي المكالمات والناجحة — {period_title}", hdr_a, last_a, [2, 3], [XL_LIGHT, XL_GREEN], max(col_h, pair_h - 2 if n_agents > 14 else col_h))
+    c2 = bar_h("✅ نسبة نجاح كل محصّل", hdr_r, last_r, 2, max(col_h, pair_h - 2 if n_agents > 14 else col_h),
+               gradient=True, val_title="نسبة النجاح", val_max=100)
+    row_h1 = max(col_h, pair_h - 2 if n_agents > 14 else col_h)
+    place(c1, 0, y[0]); place(c2, 1, y[0]); advance(row_h1)
+
+    # 2) الناجحة مقابل غير الناجحة (عرض كامل)
+    c3 = bar_col(f"✅ الناجحة مقابل غير الناجحة ({period_title})", hdr_a, last_a, [3, 4], [XL_GREEN, XL_LIGHT], 11.5, width=FULL)
+    place(c3, 0, y[0]); advance(11.5)
+
+    # 3) متوسط المدة | عدم الرد
+    if hdr_d or hdr_n:
+        left = bar_h(f"⏱️ متوسط مدة المكالمات ({period_title})", hdr_d, last_d, 2, pair_h, val_title="دقيقة") if hdr_d else None
+        right = bar_h(f"📝 إفادات عدم الرد (لا يرد / مغلق) ({period_title})", hdr_n, last_n, 3, pair_h,
+                      val_title="عدد الإفادات") if hdr_n else None
+        if left and right:
+            place(left, 0, y[0]); place(right, 1, y[0])
+        else:
+            place(left or right, 0, y[0])
+        advance(pair_h)
+
+    # 4) التوصل للعميل
+    if hdr_re:
+        d1 = donut("📞 تم التوصل مقابل لم يتم التوصل", hdr_re, last_re, [XL_GREEN, XL_LIGHT], 11.5)
+        place(d1, 0, y[0])
+        if hdr_rs:
+            r1 = bar_col("🔎 أسباب عدم التوصل", hdr_rs, last_rs, [2], [XL_LIGHT], 11.5, val_title="عدد الإفادات", legend=None)
+            place(r1, 1, y[0])
+        advance(11.5)
+        if hdr_ra:
+            r2 = bar_col("👥 التوصل للعميل لكل محصّل", hdr_ra, last_ra, list(range(2, 2 + len(ra_cols))),
+                         [XL_GREEN if c == REACH_YES else XL_LIGHT for c in ra_cols], 11.5, stacked=True, width=FULL,
+                         val_title="عدد الإفادات")
+            place(r2, 0, y[0]); advance(11.5)
+
+    # 5) الجنسية
+    if hdr_nt:
+        nat_color = {NATIONALITY_SA: XL_GREEN, NATIONALITY_FOREIGN: XL_GOLD, NATIONALITY_UNKNOWN: XL_GRAY}
+        d2 = donut("🌍 توزيع الإفادات حسب الجنسية", hdr_nt, last_nt, [nat_color[n] for n in nat_labels], 11.5)
+        b2 = bar_col("✅ الإفادات والناجحة حسب الجنسية", hdr_ns, last_ns, [2, 3], [XL_LIGHT, XL_GREEN], 11.5,
+                     rot=None, val_title="عدد الإفادات")
+        place(d2, 0, y[0]); place(b2, 1, y[0]); advance(11.5)
+        if hdr_na:
+            b3 = bar_col("👥 جنسية العملاء لكل محصّل", hdr_na, last_na, list(range(2, 2 + len(nat_cols))),
+                         [nat_color[c] for c in nat_cols], 11.5, stacked=True, width=FULL, val_title="عدد الإفادات")
+            place(b3, 0, y[0]); advance(11.5)
+
+    # 6) النشاط الساعي
+    if hdr_h:
+        b4 = bar_col("🕐 مغطاة / ناجحة ساعة بساعة — كل المحصلين", hdr_h, last_h, [2, 3], [XL_LIGHT, XL_GREEN], 11.5,
+                     rot=None, width=FULL, val_title="عدد المكالمات")
+        place(b4, 0, y[0]); advance(11.5)
+
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def render_dashboard_charts_download(df, stored):
+    """زرار تحميل شارتات داش بورد كشيت إكسيل (نفس العرض الحالي، بما فيه فلتر المحصّل لو متفعّل)."""
+    sales_col, time_col = stored["sales_col"], stored["time_col"]
+    selected = st.session_state.get(CLASSIFICATION_AGENT_FILTER_KEY) or ""
+    cache_key = (stored.get("hash"), str(selected), len(df))
+    cache = st.session_state.get("_dash_charts_xlsx")
+    if not cache or cache.get("key") != cache_key:
+        try:
+            view = get_classification_view(df, sales_col)
+            agent = build_agent_activity(view, sales_col)
+            if agent.empty:
+                st.session_state["_dash_charts_xlsx"] = {"key": cache_key, "data": None, "err": "لا توجد بيانات كفاية للشارتات."}
+            else:
+                work = add_reach_and_nationality_columns(view).copy()
+                work["_success"] = _activity_success_mask(work, CLASSIFICATION_COL).astype(int)
+                data = build_dashboard_charts_excel(
+                    agent, work, sales_col, time_col, "داش بورد",
+                    no_answer_table=build_no_answer_table(view, sales_col),
+                )
+                st.session_state["_dash_charts_xlsx"] = {"key": cache_key, "data": data, "err": None}
+        except Exception as exc:
+            st.session_state["_dash_charts_xlsx"] = {"key": cache_key, "data": None, "err": str(exc)}
+        cache = st.session_state["_dash_charts_xlsx"]
+    if cache.get("data"):
+        stem = re.sub(r"\.[^.]+$", "", str(stored.get("name", ""))) or "داش_بورد"
+        st.download_button(
+            "📥 تحميل شارتات الداش بورد (Excel)",
+            data=cache["data"],
+            file_name=f"شارتات_داش_بورد_{stem}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dash_charts_xlsx_download", use_container_width=True, type="primary",
+        )
+    elif cache.get("err"):
+        st.warning(f"تعذر تجهيز ملف شارتات الإكسيل: {cache['err']}")
+
+
 def _render_dash_board(stored):
     df = stored["df"]
     st.caption(f"📄 {stored['name']} — {len(df):,} مكالمة")
     for note in stored.get("notes", []):
         st.caption(f"ℹ️ {note}")
+    render_dashboard_charts_download(df, stored)
     render_performance_section(df, stored["sales_col"], stored["time_col"], stored["name"])
     render_period_charts(df, stored["sales_col"], stored["time_col"], "داش بورد")
     with st.expander("📋 عرض بيانات الملف"):

@@ -14,6 +14,7 @@
   - تحليل نشاط المحصّلين (Dashboard + تصدير HTML)
   - تنضيف أرقام التواصل (استخراج الأرقام الصحيحة في أعمدة جانبية)
   - أداء المحصّلين (نشاط + سدادات + محفظة لفترة، ترتيب وتغطية وتركيز على فئات المديونيات)
+  - مراجعة السدادات (وصلات السداد: صور/PDF/إكسيل × شيت السدادات — مطابقة المبلغ والتاريخ + ملاحظات)
 
 أسماء الأعمدة قابلة للتعديل من قسم الإعدادات أعلى الملف.
 """
@@ -16347,6 +16348,1066 @@ def page_collectors_performance():
     _cpr_render_quality(result)
 
 
+# ==========================================================
+# 🔍 تويب: مراجعة السدادات (شيت السدادات × ملف وصلات السدادات)
+# - بياخد رقم المطالبة من كل صف في الشيت ويدوّر عليه في ملف الوصلات
+# - يقارن مبلغ الوصل مع عمود Payments وتاريخ السداد مع عمود Date of receit
+# - يضيف عمودين: «الملاحظات» و«تاريخ الايصال»
+# ==========================================================
+
+from datetime import date as _pay_date
+from datetime import timedelta as _pay_timedelta
+
+PAY_REVIEW_SHEET_KEY = "pay_review_sheet_upload"
+PAY_REVIEW_RECEIPTS_KEY = "pay_review_receipts_upload"
+PAY_REVIEW_RESULT_KEY = "pay_review_result"
+
+PAY_NOTES_COL = "الملاحظات"
+PAY_RECEIPT_DATE_COL = "تاريخ الايصال"
+PAY_OK_TEXT = "ايصال صحيح"
+PAY_NO_CLAIM_TEXT = "رقم المطالبة فاضي في الشيت — مش قادر أطابقه"
+PAY_MISSING_TEXT = "مفيش وصل برقم المطالبة ده في ملف الوصلات"
+
+PAY_CLAIM_CANDIDATES = [
+    "رقم المطالبة", "رقم المطالبه", "المطالبة", "المطالبه", "رقم الوصل", "رقم الايصال",
+    "Claim", "Claim No", "Claim No.", "Claim Number", "Claim #", "Claim ID", "Claim No",
+    "Receipt No", "Receipt Number", "Receipt #",
+]
+PAY_AMOUNT_CANDIDATES = [
+    "Payments", "Payment", "Paid Amount", "Amount Paid", "Receipt Amount", "Amount",
+    "المبلغ المسدد", "مبلغ السداد", "قيمة السداد", "المبلغ المدفوع", "المبلغ",
+]
+PAY_DATE_CANDIDATES = [
+    "Date of receit", "Date of Receit", "Date Of Receit", "Date of receipt", "Date of Receipt",
+    "تاريخ الايصال", "تاريخ الإيصال", "تاريخ السداد", "تاريخ الوصل", "تاريخ الاستلام",
+    "Payment Date", "Receipt Date", "تاريخ الدفع",
+]
+PAY_CLAIM_KEYWORDS = ("مطالب", "claim", "وصل", "receipt")
+PAY_AMOUNT_KEYWORDS = ("payment", "amount", "مبلغ", "سداد", "مدفوع", "paid", "قيمة")
+PAY_DATE_KEYWORDS = ("تاريخ", "date", "receit", "receipt", "سداد")
+
+_PAY_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_PAY_HEADER_HINTS = (
+    "مطالب", "claim", "مبلغ", "amount", "تاريخ", "date", "payment", "سداد", "وصل",
+    "receipt", "اسم", "name", "account", "حساب", "مدين", "customer", "notes", "ملاحظ",
+)
+
+
+# ---------------------------------------------------------------- أدوات قراءة وتنضيف
+def _pay_clean_text(value):
+    """خلية -> نص منظّف (أرقام عربية تتحول لإنجليزية)."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and pd.isna(value):
+        return ""
+    return re.sub(r"\s+", " ", str(value).translate(_PAY_AR_DIGITS)).strip()
+
+
+def _pay_pick_column(df, candidates, keywords=()):
+    """يلاقي عمود بالقايمة المعروفة، ولو مش موجود يدوّر بالكلمات المفتاحية."""
+    if df is None or not len(df.columns):
+        return None
+    found = find_column(df, list(candidates))
+    if found:
+        return found
+    normalized = {c: _pay_clean_text(c).casefold() for c in df.columns}
+    for cand in candidates:
+        target = _pay_clean_text(cand).casefold()
+        for col, name in normalized.items():
+            if name == target:
+                return col
+    for keyword in keywords:
+        key = keyword.casefold()
+        for col, name in normalized.items():
+            if key in name:
+                return col
+    return None
+
+
+def _pay_claim_key(value):
+    """مفتاح مطابقة رقم المطالبة (نص موحّد بدون مسافات وبدون .0)."""
+    text = _pay_clean_text(value)
+    if not text or text.casefold() in {"nan", "none", "null", "nat", "-", "0"}:
+        return ""
+    text = re.sub(r"\.0+$", "", text)
+    text = re.sub(r"\s+", "", text)
+    return text.upper()
+
+
+def _pay_claim_loose(value):
+    """مفتاح احتياطي: الأرقام بس بدون أصفار في الأول (لو الإكسيل شال الصفر)."""
+    digits = re.sub(r"\D", "", _pay_claim_key(value))
+    return digits.lstrip("0")
+
+
+def _pay_parse_amount(value):
+    """خلية مبلغ -> float أو None (بيتعامل مع 1,500.00 و 1500 و (1500))."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return None if pd.isna(value) else float(value)
+    text = _pay_clean_text(value).replace("\u00a0", " ")
+    if not text or text.casefold() in {"nan", "none", "null", "-"}:
+        return None
+    negative = text.startswith("(") and text.endswith(")")
+    text = re.sub(r"[^\d,.\-]", "", text).strip("-")
+    if not text or text in {".", ",", "-"}:
+        return None
+    if "," in text and "." in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        left, _, right = text.partition(",")
+        if right.isdigit() and len(right) == 3 and left.isdigit():
+            text = left + right          # 1,500 => 1500
+        else:
+            text = left + "." + right    # 1,50  => 1.50
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return -number if negative else number
+
+
+def _pay_parse_date(value, dayfirst=True):
+    """خلية تاريخ -> datetime.date أو None (بتتعامل مع نص/تاريخ/رقم إكسيل)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, pd.Timestamp):
+        return value.date()
+    if isinstance(value, _pay_date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if pd.isna(value):
+            return None
+        if 20000 < float(value) < 60000:      # رقم إكسيل التسلسلي
+            return (datetime(1899, 12, 30) + _pay_timedelta(days=float(value))).date()
+        return None
+    text = _pay_clean_text(value)
+    if not text or text.casefold() in {"nan", "none", "null", "nat", "-"}:
+        return None
+    # صيغة سنة/شهر/يوم (2026-01-05) لازم تتقرأ بالصح مهما كان إعداد dayfirst
+    if re.match(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", text):
+        parsed = pd.to_datetime(text, errors="coerce", yearfirst=True)
+    else:
+        parsed = pd.to_datetime(text, errors="coerce", dayfirst=dayfirst)
+    if pd.isna(parsed):
+        swapped = text.replace("\\", "/").replace("-", "/").replace(".", "/")
+        parsed = pd.to_datetime(swapped, errors="coerce", dayfirst=dayfirst)
+    if pd.isna(parsed):
+        return None
+    return parsed.date()
+
+
+def _pay_fmt_amount(value):
+    if value is None:
+        return "—"
+    return f"{value:,.2f}"
+
+
+def _pay_fmt_date(value):
+    if value is None:
+        return "—"
+    return value.strftime("%Y-%m-%d")
+
+
+# ---------------------------------------------------------------- قراءة الملفات
+def _pay_load_raw(data, filename):
+    """كل شيتات الملف كـ DataFrame خام (بدون صف عناوين) — CSV = شيت واحد."""
+    lower = (filename or "").lower()
+    if lower.endswith((".csv", ".txt")):
+        last_error = None
+        for encoding in ("utf-8-sig", "cp1256", "latin-1"):
+            try:
+                return {"CSV": pd.read_csv(io.BytesIO(data), header=None, dtype=object, encoding=encoding)}
+            except UnicodeDecodeError as error:
+                last_error = error
+        raise last_error
+    book = pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=object)
+    return {str(name): raw for name, raw in book.items() if raw is not None and not raw.empty}
+
+
+def _pay_detect_header_row(raw):
+    """يحاول يعرف أي صف فيه أسماء الأعمدة (بعض التقارير فيها عنوان فوق الهيدر)."""
+    best_row, best_score = 0, 0
+    for idx in range(min(len(raw), 12)):
+        cells = [_pay_clean_text(v).casefold() for v in raw.iloc[idx].tolist()]
+        cells = [c for c in cells if c]
+        if len(cells) < 2:
+            continue
+        score = sum(1 for c in cells if any(hint in c for hint in _PAY_HEADER_HINTS))
+        score -= sum(1 for c in cells if re.fullmatch(r"[\d.,\-]+", c))
+        if score > best_score:
+            best_row, best_score = idx, score
+    return best_row
+
+
+def _pay_frame_from_raw(raw, header_row):
+    """يحوّل الجدول الخام لـ DataFrame بعناوين من الصف المحدد."""
+    body = raw.iloc[int(header_row):].reset_index(drop=True)
+    if body.empty:
+        return body
+    header, seen, columns = [], {}, []
+    for idx, value in enumerate(body.iloc[0].tolist()):
+        name = _pay_clean_text(value) or f"عمود {idx + 1}"
+        if name in seen:
+            seen[name] += 1
+            name = f"{name} ({seen[name]})"
+        else:
+            seen[name] = 0
+        header.append(name)
+    df = body.iloc[1:].copy()
+    df.columns = header
+    df = df.dropna(how="all").reset_index(drop=True)
+    return df
+
+
+def _pay_receipts_from_frame(df, claim_col, amount_col, date_col, source, dayfirst=True):
+    """جدول وصلات -> صفوف موحّدة (رقم المطالبة + المبلغ + التاريخ)."""
+    rows = []
+    if df is None or not len(df) or not claim_col:
+        return rows
+    for _, row in df.iterrows():
+        claim = _pay_claim_key(row.get(claim_col))
+        if not claim:
+            continue
+        rows.append({
+            "claim_key": claim,
+            "claim_loose": _pay_claim_loose(claim),
+            "amount": _pay_parse_amount(row.get(amount_col)) if amount_col else None,
+            "date": _pay_parse_date(row.get(date_col), dayfirst=dayfirst) if date_col else None,
+            "source": source,
+        })
+    return rows
+
+
+_PAY_PDF_CLAIM_RE = re.compile(
+    r"(?:رقم\s*المطالبة|رقم\s*المطالبه|المطالبة|رقم\s*الوصل|رقم\s*الإيصال|رقم\s*الايصال"
+    r"|Claim\s*(?:No\.?|Number|#|ID)?|Receipt\s*(?:No\.?|Number|#)?)\s*[:#\-]?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9/\-]{2,})",
+    re.IGNORECASE,
+)
+_PAY_PDF_AMOUNT_RE = re.compile(
+    r"(?:المبلغ|الإجمالي|الاجمالي|مبلغ\s*السداد|المبلغ\s*المدفوع|Total|Amount|Paid)"
+    r"\s*[:#\-]?\s*([\d][\d,\.]*)",
+    re.IGNORECASE,
+)
+_PAY_PDF_DATE_RE = re.compile(
+    r"(?:تاريخ\s*السداد|تاريخ\s*الدفع|تاريخ\s*الإيصال|تاريخ\s*الايصال|تاريخ\s*الوصل"
+    r"|Payment\s*Date|Date\s*of\s*(?:Receit|Receipt)|Receipt\s*Date|Date)"
+    r"\s*[:#\-]?\s*(\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4})",
+    re.IGNORECASE,
+)
+
+
+def _pay_pdf_pages(data):
+    """نص كل صفحة من الـPDF — بيرجع (الصفحات، رسالة الخطأ)."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        try:
+            from PyPDF2 import PdfReader
+        except ImportError:
+            return None, "مكتبة قراءة الـPDF مش متسطبة — شغّل: pip install pypdf"
+    try:
+        reader = PdfReader(io.BytesIO(data))
+    except Exception as error:
+        return None, f"تعذر فتح ملف الـPDF: {error}"
+    pages = []
+    for page in reader.pages:
+        try:
+            pages.append(page.extract_text() or "")
+        except Exception:
+            pages.append("")
+    return pages, None
+
+
+def _pay_pdf_claim_token(text):
+    """أول قيمة بعد كلمة «رقم المطالبة / Claim» فيها رقم فعلي (عشان نتجنب كلمات زي RECEIPT)."""
+    pos = 0
+    while True:
+        match = _PAY_PDF_CLAIM_RE.search(text, pos)
+        if not match:
+            return None
+        token = match.group(1).strip()
+        if re.search(r"\d", token):
+            return token
+        pos = match.start() + 1   # نكمّل من بعد بداية المطابقة مش من آخرها
+
+
+def _pay_receipts_from_pdf(data, filename, dayfirst=True):
+    """استخراج الوصولات من ملف PDF — بيرجع (الصفوف، الملاحظات)."""
+    rows, issues = [], []
+    pages, error = _pay_pdf_pages(data)
+    if pages is None:
+        issues.append(f"{filename}: {error}")
+        return rows, issues
+    unparsed = 0
+    for number, text in enumerate(pages, start=1):
+        text = _pay_clean_text(text.replace("\n", " ").replace("  ", " "))
+        claim = _pay_claim_key(_pay_pdf_claim_token(text))
+        if not claim:
+            unparsed += 1
+            continue
+        amount_match = _PAY_PDF_AMOUNT_RE.search(text)
+        date_match = _PAY_PDF_DATE_RE.search(text)
+        rows.append({
+            "claim_key": claim,
+            "claim_loose": _pay_claim_loose(claim),
+            "amount": _pay_parse_amount(amount_match.group(1)) if amount_match else None,
+            "date": _pay_parse_date(date_match.group(1), dayfirst=dayfirst) if date_match else None,
+            "source": f"{filename} · صفحة {number}",
+        })
+    if unparsed:
+        issues.append(
+            f"{filename}: {unparsed} صفحة من {len(pages)} مش قادر أطلع منها رقم مطالبة — "
+            "لو الوصولات شكلها مختلف ابعتهولي عشان أظبط قراءتها."
+        )
+    return rows, issues
+
+
+def _pay_row_is_summary(row):
+    """صف إجماليات (زي صف المحفظة) مفيهوش رقم مطالبة — مش صف سداد."""
+    filled = 0
+    for value in row.tolist():
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            continue
+        if not str(value).strip():
+            continue
+        filled += 1
+    return filled <= 4
+
+
+# ---------------------------------------------------------------- وصلات صور + OCR
+PAY_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
+PAY_OCR_MIN_SIDE = 1600          # بنكبّر الصورة قبل القراءة — بيرفع دقة التاريخ
+_PAY_OCR_LOOKALIKE = str.maketrans({
+    "O": "0", "o": "0", "l": "1", "I": "1", "|": "1", "S": "5", "B": "8", "Z": "2",
+})
+_PAY_OCR_DATE_RE = re.compile(r"(?<!\d)(\d{1,4})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{2,4})(?!\d)")
+_PAY_OCR_DATE_LABELS = [
+    ("transaction date", 4), ("date & time", 4), ("date and time", 4), ("payment date", 4),
+    ("transfer date", 4), ("تاريخ العملية", 4),
+    ("value date", 2), ("posting date", 2),
+    ("date", 3), ("تاريخ", 3),
+]
+_PAY_OCR_CLAIM_RE = re.compile(r"[A-Z]-\d{2}-\d{4}-\d-\d{3}-\d{6}-\d{3}", re.IGNORECASE)
+
+
+def _pay_parse_receipt_filename(name):
+    """اسم ملف زي 954860_C-01-2022-4-411-032618-001-6000.png -> (رقم المطالبة، المبلغ)."""
+    stem = re.sub(r"\.[^.]+$", "", str(name).split("/")[-1].split("\\")[-1]).strip()
+    if "_" in stem:
+        head, _, tail = stem.partition("_")
+        if head.isdigit() and tail:
+            stem = tail
+    match = re.match(r"^(?P<claim>.+?)[-_ ](?P<amount>\d+(?:[.,]\d{1,2})?)$", stem)
+    if not match:
+        return _pay_claim_key(stem), None
+    return _pay_claim_key(match.group("claim")), _pay_parse_amount(match.group("amount"))
+
+
+def _pay_ocr_available(tesseract_cmd=""):
+    """أول محرك OCR متاح: (اسم المحرك، رسالة لو مفيش حاجة)."""
+    try:
+        import pytesseract
+        from PIL import Image  # noqa: F401
+        if tesseract_cmd:
+            pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+        try:
+            pytesseract.get_tesseract_version()
+            return "tesseract", ""
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        import easyocr  # noqa: F401
+        return "easyocr", ""
+    except Exception:
+        pass
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+        return "rapidocr", ""
+    except Exception:
+        pass
+    return "", (
+        "محتاج مكتبة OCR لقراءة تاريخ السداد من صور الوصولات. أسطّب واحدة من دول: "
+        "`pip install pytesseract` + برنامج Tesseract، أو `pip install easyocr`، "
+        "أو `pip install rapidocr-onnxruntime`."
+    )
+
+
+def _pay_prepare_image(image_bytes):
+    """رمادي + تكبير — بيخلي أرقام التاريخ تتقرأ صح."""
+    from PIL import Image
+    image = Image.open(io.BytesIO(image_bytes))
+    if image.mode not in ("L", "RGB"):
+        image = image.convert("RGB")
+    image = image.convert("L")
+    scale = max(1, min(4, round(PAY_OCR_MIN_SIDE / max(1, min(image.size)))))
+    if scale > 1:
+        image = image.resize((image.width * scale, image.height * scale), Image.LANCZOS)
+    return image
+
+
+def _pay_ocr_text(image_bytes, engine="", tesseract_cmd=""):
+    """نص الصورة بالـOCR — بيرجع (النص، رسالة الخطأ)."""
+    engine = engine or _pay_ocr_available(tesseract_cmd)[0]
+    if not engine:
+        return "", _pay_ocr_available(tesseract_cmd)[1]
+    try:
+        image = _pay_prepare_image(image_bytes)
+    except Exception as error:
+        return "", f"تعذر فتح الصورة: {error}"
+    try:
+        if engine == "tesseract":
+            import pytesseract
+            if tesseract_cmd:
+                pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+            return pytesseract.image_to_string(image, lang="eng", config="--psm 3"), ""
+        if engine == "easyocr":
+            import easyocr
+            import numpy as np
+            reader = _pay_easyocr_reader()
+            result = reader.readtext(np.array(image), detail=0)
+            return "\n".join(result), ""
+        if engine == "rapidocr":
+            from rapidocr_onnxruntime import RapidOCR
+            import numpy as np
+            result, _ = _pay_rapidocr_engine()(np.array(image))
+            return "\n".join(item[1] for item in (result or [])), ""
+    except Exception as error:
+        return "", f"الـOCR فشل: {error}"
+    return "", "محرك OCR غير معروف"
+
+
+@st.cache_resource(show_spinner=False)
+def _pay_easyocr_reader():
+    import easyocr
+    return easyocr.Reader(["en"], gpu=False)
+
+
+@st.cache_resource(show_spinner=False)
+def _pay_rapidocr_engine():
+    from rapidocr_onnxruntime import RapidOCR
+    return RapidOCR()
+
+
+def _pay_pick_date_from_text(text):
+    """أقرب تاريخ سداد في نص الوصل — بيرجع (date، وصف المصدر) أو (None، سبب)."""
+    if not text or not text.strip():
+        return None, "مفيش نص مقروء"
+    clean = text.replace("\u200f", " ").replace("\u200e", " ")
+    loose = clean.translate(_PAY_OCR_LOOKALIKE)      # O->0 و l->1 (نفس الطول)
+    found, seen = [], set()
+    for source in (clean, loose):
+        for match in _PAY_OCR_DATE_RE.finditer(source):
+            if (match.start(), match.end()) in seen:
+                continue
+            seen.add((match.start(), match.end()))
+            first, second, third = match.group(1), match.group(2), match.group(3)
+            try:
+                if len(first) == 4:
+                    year, month, day = int(first), int(second), int(third)
+                else:
+                    year = int(third) + (2000 if len(third) == 2 else 0)
+                    day, month = int(first), int(second)
+            except ValueError:
+                continue
+            if not (2015 <= year <= 2035 and 1 <= month <= 12 and 1 <= day <= 31):
+                continue
+            found.append((match.start(), _pay_date(year, month, day)))
+    if not found:
+        return None, "مفيش تاريخ في الوصل"
+    found.sort()
+    low = clean.casefold()
+    best = None
+    for label, weight in _PAY_OCR_DATE_LABELS:
+        start = 0
+        while True:
+            index = low.find(label, start)
+            if index < 0:
+                break
+            start = index + 1
+            for position, value in found:
+                if index <= position <= index + 160:
+                    score = (weight, -abs(position - index))
+                    if best is None or score > best[0]:
+                        best = (score, value, label)
+                    break
+    if best:
+        return best[1], best[2]
+    return found[0][1], "أول تاريخ في الوصل"
+
+
+@st.cache_data(show_spinner=False, max_entries=300)
+def _pay_ocr_cached(image_bytes, engine, tesseract_cmd=""):
+    """قراءة الصورة بالـOCR مع كاش — مش بتتعاد مع كل rerun."""
+    return _pay_ocr_text(image_bytes, engine=engine, tesseract_cmd=tesseract_cmd)
+
+
+def _pay_receipt_from_image(name, data, dayfirst=True, engine="", tesseract_cmd="",
+                            text=None, error=None):
+    """وصل صورة -> صف موحّد. رقم المطالبة والمبلغ من اسم الملف، والتاريخ من الـOCR."""
+    claim, amount = _pay_parse_receipt_filename(name)
+    if text is None:
+        text, error = _pay_ocr_cached(data, engine, tesseract_cmd)
+    date, why = _pay_pick_date_from_text(text) if text else (None, error or "مفيش نص")
+    row = {
+        "claim_key": claim,
+        "claim_loose": _pay_claim_loose(claim),
+        "amount": amount,
+        "date": date,
+        "source": str(name),
+    }
+    issue = None
+    if not claim:
+        issue = f"{name}: مش قادر أطلع رقم المطالبة من اسم الملف."
+    elif error:
+        issue = f"{name}: {error}"
+    elif date is None:
+        issue = f"{name}: تاريخ السداد مش مقروء ({why}) — الصف هيتعلّم للمراجعة."
+    in_image = {_pay_claim_key(m.group(0)) for m in _PAY_OCR_CLAIM_RE.finditer(text or "")}
+    in_image.discard("")
+    if claim and in_image and claim not in in_image:
+        row["source"] = f"{name} · رقم المطالبة في الصورة: {'، '.join(sorted(in_image))}"
+    return row, issue
+
+
+def _pay_unzip(data):
+    """يفك الملف المضغوط (حتى لو امتداده مش .zip) ويرجّع [(الاسم، البايتات)]."""
+    items = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                if "__MACOSX" in name or name.split("/")[-1].startswith("."):
+                    continue
+                items.append((name, archive.read(info)))
+    except Exception:
+        return []
+    return items
+
+
+def _pay_build_index(rows):
+    """يبني فهرس: رقم المطالبة -> كل الوصولات بتاعته.
+
+    loose_index بيستخدم كاحتياطي لو الإكسيل شال الأصفار من أول رقم المطالبة،
+    وبنسجّله بس لما يكون الرقم كله أرقام وطويل كفاية ومش متعارض مع رقم تاني.
+    """
+    index, loose_rows = {}, {}
+    for row in rows:
+        index.setdefault(row["claim_key"], []).append(row)
+        loose = row.get("claim_loose") or ""
+        if len(loose) >= 4 and loose.isdigit():
+            loose_rows.setdefault(loose, {}).setdefault(row["claim_key"], []).append(row)
+    loose_index = {
+        loose: next(iter(bucket.values()))
+        for loose, bucket in loose_rows.items()
+        if len(bucket) == 1
+    }
+    return index, loose_index
+
+
+def _pay_review_sheet(df, claim_col, amount_col, date_col, index, loose_index,
+                      tol_amount=0.01, tol_days=0, dayfirst=True):
+    """صف صف: يقارن الشيت بالوصل.
+
+    «ايصال صحيح» = رقم المطالبة اتلقى والمبلغ مطابق. أي مشكلة تانية (زي فرق التاريخ
+    أو تاريخ مش مقروء) بتتكتب بين قوسين جنبه. المبلغ الغلط أو الوصل الناقص = مش صحيح.
+    """
+    notes, receipt_dates, statuses = [], [], []
+    for _, row in df.iterrows():
+        claim = _pay_claim_key(row.get(claim_col))
+        if not claim:
+            if _pay_row_is_summary(row):
+                notes.append("")
+                receipt_dates.append(None)
+                statuses.append("summary")
+            else:
+                notes.append(PAY_NO_CLAIM_TEXT)
+                receipt_dates.append(None)
+                statuses.append("no_claim")
+            continue
+        hits = index.get(claim)
+        if not hits:
+            loose = _pay_claim_loose(claim)
+            hits = loose_index.get(loose) if loose else None
+        if not hits:
+            notes.append(PAY_MISSING_TEXT)
+            receipt_dates.append(None)
+            statuses.append("missing")
+            continue
+
+        amounts = [h["amount"] for h in hits if h["amount"] is not None]
+        dates = [h["date"] for h in hits if h["date"] is not None]
+        total_amount = round(sum(amounts), 2) if amounts else None
+        receipt_date = max(dates) if dates else None
+        receipt_dates.append(receipt_date)
+
+        sheet_amount = _pay_parse_amount(row.get(amount_col)) if amount_col else None
+        sheet_date = _pay_parse_date(row.get(date_col), dayfirst=dayfirst) if date_col else None
+
+        # --- المبلغ: هو اللي بيحدد صحة الإيصال
+        if sheet_amount is None:
+            amount_text, amount_ok = "المبلغ مش موجود في الشيت (عمود Payments فاضي)", False
+        elif total_amount is None:
+            amount_text, amount_ok = "مفيش مبلغ مقروء في الوصل", False
+        elif abs(total_amount - sheet_amount) > tol_amount:
+            amount_text = (
+                f"المبلغ غلط: الشيت {_pay_fmt_amount(sheet_amount)} "
+                f"والوصل {_pay_fmt_amount(total_amount)} "
+                f"(الفرق {_pay_fmt_amount(abs(total_amount - sheet_amount))})"
+            )
+            amount_ok = False
+        else:
+            amount_text, amount_ok = "المبلغ صح", True
+
+        # --- التاريخ: مشكلة بتتكتب جنب الحكم مش بتلغيه
+        date_note = ""
+        if not dates:
+            date_note = "تاريخ السداد مش مقروء من الوصل — راجعه يدويًا"
+        elif sheet_date is None:
+            date_note = "عمود Date of Receit فاضي في الشيت فمش قادر أقارن التاريخ"
+        elif len(set(dates)) == 1:
+            if abs((sheet_date - dates[0]).days) > tol_days:
+                date_note = (
+                    f"تاريخ السداد في الوصل {_pay_fmt_date(dates[0])} "
+                    f"مختلف عن Date of Receit في الشيت {_pay_fmt_date(sheet_date)}"
+                )
+        else:
+            listed = "، ".join(sorted({_pay_fmt_date(d) for d in dates}))
+            if all(abs((sheet_date - d).days) > tol_days for d in dates):
+                date_note = (
+                    f"فيه {len(dates)} وصولات بتواريخ مختلفة ({listed}) ومفيش منهم "
+                    f"مطابق لتاريخ الشيت {_pay_fmt_date(sheet_date)}"
+                )
+            else:
+                date_note = f"فيه {len(dates)} وصولات بتواريخ مختلفة ({listed}) — راجعهم يدويًا"
+
+        if amount_ok:
+            note = PAY_OK_TEXT
+            if len(hits) > 1:
+                note = f"{note} (عدد الوصولات: {len(hits)})"
+            if date_note:
+                note = f"{note} ({date_note})" if len(hits) == 1 else f"{note} ({date_note})"
+            statuses.append("ok" if not date_note else "ok_date")
+        else:
+            note = amount_text
+            if date_note:
+                note = f"{note} ({date_note})"
+            if len(hits) > 1:
+                note = f"{note} (عدد الوصولات: {len(hits)})"
+            statuses.append("mismatch")
+        notes.append(note)
+    return notes, receipt_dates, statuses
+
+
+def _pay_excel_bytes(out_df, notes_col=PAY_NOTES_COL, date_col=PAY_RECEIPT_DATE_COL, statuses=None):
+    """إكسيل فيه كل أعمدة الشيت + الملاحظات + تاريخ الايصال (مع تلوين وترتيب مقروء)."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    statuses = list(statuses or [])
+    buffer = io.BytesIO()
+    sheet_title = "مراجعة السدادات"
+    columns = list(out_df.columns)
+
+    def _is_date_like(series):
+        values = [v for v in series.tolist()
+                  if v is not None and not (isinstance(v, float) and pd.isna(v))]
+        if not values:
+            return False, False
+        dates = [v for v in values if isinstance(v, (datetime, _pay_date, pd.Timestamp))]
+        if len(dates) < max(1, int(len(values) * 0.9)):   # عمود تواريخ (بيسمح بقيم نصية قليلة)
+            return False, False
+        has_time = any(
+            isinstance(v, datetime) and (v.hour or v.minute or v.second) for v in dates
+        )
+        return True, has_time
+
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        out_df.to_excel(writer, index=False, sheet_name=sheet_title)
+        ws = writer.sheets[sheet_title]
+
+        header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill("solid", fgColor="1F4E78")
+        for cell in ws[1]:
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+        fills = {
+            "ok": PatternFill("solid", fgColor="E2EFDA"),
+            "mismatch": PatternFill("solid", fgColor="FCE4D6"),
+            "missing": PatternFill("solid", fgColor="FFF2CC"),
+            "no_claim": PatternFill("solid", fgColor="F2F2F2"),
+        }
+        notes_idx = columns.index(notes_col) + 1 if notes_col in columns else None
+
+        date_columns = {}
+        for idx, name in enumerate(columns, start=1):
+            is_date, has_time = _is_date_like(out_df[name])
+            if is_date:
+                date_columns[idx] = "yyyy-mm-dd hh:mm" if has_time else "yyyy-mm-dd"
+                for row_number in range(2, ws.max_row + 1):
+                    cell = ws.cell(row_number, idx)
+                    if isinstance(cell.value, (datetime, _pay_date)):
+                        cell.number_format = date_columns[idx]
+
+        for row_number in range(2, ws.max_row + 1):
+            status = statuses[row_number - 2] if row_number - 2 < len(statuses) else None
+            if notes_idx:
+                cell = ws.cell(row_number, notes_idx)
+                cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+                if status in fills:
+                    cell.fill = fills[status]
+                text = "" if cell.value is None else str(cell.value)
+                lines = max(1, -(-len(text) // 55))
+                ws.row_dimensions[row_number].height = 16 * lines
+
+        for idx, name in enumerate(columns, start=1):
+            if name == notes_col:
+                ws.column_dimensions[get_column_letter(idx)].width = 60
+                continue
+            if idx in date_columns:
+                ws.column_dimensions[get_column_letter(idx)].width = 18
+                continue
+            widest = len(str(name))
+            for value in out_df[name].head(300).tolist():
+                if value is None or (isinstance(value, float) and pd.isna(value)):
+                    continue
+                widest = max(widest, len(str(value)))
+            ws.column_dimensions[get_column_letter(idx)].width = max(10, min(widest + 2, 45))
+
+        ws.freeze_panes = "A2"
+        if ws.max_row > 1:
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{ws.max_row}"
+    return buffer.getvalue()
+
+
+# ---------------------------------------------------------------- الصفحة
+def page_payments_review():
+    page_header(
+        "RECEIPTS REVIEW",
+        "🔍 مراجعة السدادات",
+        "ارفع شيت السدادات وملف وصلات السداد — هيمشي صف صف، يدوّر على رقم المطالبة، "
+        "ويقارن المبلغ والتاريخ ويضيف عمود «الملاحظات» وعمود «تاريخ الايصال»",
+    )
+
+    col_sheet, col_receipts = st.columns(2)
+    with col_sheet:
+        sheet_file = st.file_uploader(
+            "📊 شيت السدادات — Excel أو CSV",
+            type=["xlsx", "xlsm", "xls", "csv"],
+            key=PAY_REVIEW_SHEET_KEY,
+        )
+    with col_receipts:
+        receipts_files = st.file_uploader(
+            "🧾 وصلات السدادات — ZIP صور / صور / PDF / Excel / CSV (ممكن أكتر من ملف)",
+            type=["zip", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff",
+                  "pdf", "xlsx", "xlsm", "xls", "csv", "bin"],
+            key=PAY_REVIEW_RECEIPTS_KEY,
+            accept_multiple_files=True,
+        )
+
+    if sheet_file is None:
+        st.info("ابدأ برفع شيت السدادات (اللي فيه رقم المطالبة و Payments و Date of receit).")
+        return
+    if not receipts_files:
+        st.info("ارفع كمان ملف وصلات السدادات اللي فيه رقم المطالبة وتاريخ السداد والمبلغ.")
+        return
+
+    sheet_bytes = sheet_file.getvalue()
+    try:
+        sheet_raw = _pay_load_raw(sheet_bytes, sheet_file.name)
+    except Exception as error:
+        st.error(f"تعذر قراءة شيت السدادات: {error}")
+        return
+    if not sheet_raw:
+        st.error("شيت السدادات فاضي أو مش مقروء.")
+        return
+
+    sheet_name = st.selectbox("الشيت", list(sheet_raw.keys()), key="pay_review_sheet_tab") \
+        if len(sheet_raw) > 1 else list(sheet_raw.keys())[0]
+
+    # -------------------------------------------------- إعدادات متقدمة
+    with st.expander("⚙️ إعدادات المقارنة والقراءة"):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            sheet_header = st.number_input(
+                "صف العناوين في شيت السدادات (1 = أول صف)",
+                min_value=1, max_value=50,
+                value=_pay_detect_header_row(sheet_raw[sheet_name]) + 1,
+                step=1, key=f"pay_review_sheet_header_{uploaded_file_hash(sheet_file)[:8]}",
+            )
+        with c2:
+            tol_amount = st.number_input(
+                "السماحية في المبلغ (جنيه)", min_value=0.0, max_value=1000.0, value=0.01,
+                step=0.5, format="%.2f", key="pay_review_tol_amount",
+                help="لو الفرق بين مبلغ الشيت وإجمالي الوصل أقل من كده يتحسب مطابق. خليها 0 لو عايز مطابقة تامة.",
+            )
+        with c3:
+            tol_days = st.number_input(
+                "السماحية في التاريخ (أيام)", min_value=0, max_value=30, value=0, step=1,
+                key="pay_review_tol_days",
+                help="0 = لازم نفس اليوم بالظبط.",
+            )
+        dayfirst = st.checkbox(
+            "التواريخ يوم/شهر (يوم الأول)", value=True, key="pay_review_dayfirst",
+            help="في مصر التاريخ عادة يوم/شهر/سنة. اقفلها لو الشيت شهر/يوم/سنة.",
+        )
+
+    sheet_df = _pay_frame_from_raw(sheet_raw[sheet_name], int(sheet_header) - 1)
+    if not len(sheet_df):
+        st.error("مفيش صفوف بيانات في الشيت بعد صف العناوين اللي اخترته.")
+        return
+
+    layout_tag = hashlib.md5(
+        f"{uploaded_file_hash(sheet_file)}|{sheet_name}|{int(sheet_header)}".encode("utf-8")
+    ).hexdigest()[:8]
+    sheet_cols = list(sheet_df.columns)
+    auto_claim = _pay_pick_column(sheet_df, PAY_CLAIM_CANDIDATES, PAY_CLAIM_KEYWORDS)
+    auto_amount = _pay_pick_column(sheet_df, PAY_AMOUNT_CANDIDATES, PAY_AMOUNT_KEYWORDS)
+    auto_date = _pay_pick_column(sheet_df, PAY_DATE_CANDIDATES, PAY_DATE_KEYWORDS)
+
+    def _index_of(column):
+        return sheet_cols.index(column) if column in sheet_cols else 0
+
+    m1, m2, m3 = st.columns(3)
+    with m1:
+        claim_col = st.selectbox("عمود رقم المطالبة في الشيت", sheet_cols,
+                                 index=_index_of(auto_claim), key=f"pay_review_claim_col_{layout_tag}")
+    with m2:
+        amount_col = st.selectbox("عمود المبلغ في الشيت (Payments)", sheet_cols,
+                                  index=_index_of(auto_amount), key=f"pay_review_amount_col_{layout_tag}")
+    with m3:
+        date_col = st.selectbox("عمود التاريخ في الشيت (Date of receit)", sheet_cols,
+                                index=_index_of(auto_date), key=f"pay_review_date_col_{layout_tag}")
+    if not auto_claim:
+        st.warning("مش لاقي عمود رقم المطالبة تلقائيًا — اختاره بنفسك من القايمة فوق.")
+
+    # -------------------------------------------------- قراءة ملفات الوصلات
+    engine, engine_hint = _pay_ocr_available()
+    with st.expander("🔎 قراءة صور الوصولات (OCR)", expanded=not engine):
+        tesseract_cmd = st.text_input(
+            "مسار tesseract.exe — سيبه فاضي لو متسطّب في الـPATH",
+            key="pay_review_tess_cmd",
+        ).strip()
+        if tesseract_cmd:
+            engine, engine_hint = _pay_ocr_available(tesseract_cmd)
+        if engine:
+            st.caption(f"✅ محرك قراءة الصور: {engine} — تاريخ السداد بيتقرأ من الصورة.")
+        else:
+            st.warning(engine_hint)
+        st.caption(
+            "الوصولات المدعومة: صور (PNG/JPG) جوه ملف مضغوط أو لوحدها، ملفات PDF، "
+            "أو إكسيل/CSV. رقم المطالبة والمبلغ بيتاخدوا من اسم الملف لو الملف صورة، "
+            "والتاريخ بيتقرأ من الصورة."
+        )
+
+    receipt_rows, receipt_issues = [], []
+    image_items = []
+    tabular_tables = {}
+    for uploaded in receipts_files:
+        data = uploaded.getvalue()
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            entries = _pay_unzip(data)
+            if not entries:
+                receipt_issues.append(f"{uploaded.name}: الملف المضغوط فاضي أو مش مقروء.")
+                continue
+        else:
+            entries = [(uploaded.name, data)]
+        for entry_name, payload in entries:
+            low = entry_name.lower()
+            if low.endswith(PAY_IMAGE_EXTS):
+                image_items.append((entry_name, payload))
+            elif low.endswith(".pdf"):
+                rows, issues = _pay_receipts_from_pdf(payload, entry_name, dayfirst=dayfirst)
+                receipt_rows.extend(rows)
+                receipt_issues.extend(issues)
+            elif low.endswith((".xlsx", ".xlsm", ".xls", ".csv")):
+                try:
+                    raw_tables = _pay_load_raw(payload, entry_name)
+                except Exception as error:
+                    receipt_issues.append(f"{entry_name}: تعذر القراءة ({error})")
+                    continue
+                for tab_name, raw in raw_tables.items():
+                    label = entry_name if len(raw_tables) == 1 else f"{entry_name} · {tab_name}"
+                    tabular_tables[label] = raw
+            else:
+                receipt_issues.append(f"{entry_name}: نوع ملف مش مدعوم.")
+
+    receipts_tag = hashlib.md5(
+        "|".join(sorted(uploaded_file_hash(f) or "" for f in receipts_files)).encode("utf-8")
+    ).hexdigest()[:8]
+    receipt_claim_col = receipt_amount_col = receipt_date_col = None
+    if tabular_tables:
+        first_label = next(iter(tabular_tables))
+        first_df = _pay_frame_from_raw(tabular_tables[first_label],
+                                       _pay_detect_header_row(tabular_tables[first_label]))
+        receipt_cols = list(first_df.columns)
+        if receipt_cols:
+            r_claim = _pay_pick_column(first_df, PAY_CLAIM_CANDIDATES, PAY_CLAIM_KEYWORDS)
+            r_amount = _pay_pick_column(first_df, PAY_AMOUNT_CANDIDATES, PAY_AMOUNT_KEYWORDS)
+            r_date = _pay_pick_column(first_df, PAY_DATE_CANDIDATES, PAY_DATE_KEYWORDS)
+            with st.expander("🧾 أعمدة ملف الوصلات (اتظبطت تلقائيًا — غيّرها لو غلط)",
+                             expanded=not r_claim):
+                rc1, rc2, rc3 = st.columns(3)
+                with rc1:
+                    receipt_claim_col = st.selectbox(
+                        "رقم المطالبة", receipt_cols,
+                        index=receipt_cols.index(r_claim) if r_claim in receipt_cols else 0,
+                        key=f"pay_review_r_claim_{receipts_tag}",
+                    )
+                with rc2:
+                    receipt_amount_col = st.selectbox(
+                        "مبلغ السداد", receipt_cols,
+                        index=receipt_cols.index(r_amount) if r_amount in receipt_cols else 0,
+                        key=f"pay_review_r_amount_{receipts_tag}",
+                    )
+                with rc3:
+                    receipt_date_col = st.selectbox(
+                        "تاريخ السداد", receipt_cols,
+                        index=receipt_cols.index(r_date) if r_date in receipt_cols else 0,
+                        key=f"pay_review_r_date_{receipts_tag}",
+                    )
+                st.caption(f"الملف اللي اتبنت عليه القوايم: {first_label}")
+                st.dataframe(first_df.head(5), use_container_width=True, hide_index=True)
+
+        for label, raw in tabular_tables.items():
+            frame = _pay_frame_from_raw(raw, _pay_detect_header_row(raw))
+            cols = list(frame.columns)
+            claim = receipt_claim_col if receipt_claim_col in cols else _pay_pick_column(
+                frame, PAY_CLAIM_CANDIDATES, PAY_CLAIM_KEYWORDS)
+            amount = receipt_amount_col if receipt_amount_col in cols else _pay_pick_column(
+                frame, PAY_AMOUNT_CANDIDATES, PAY_AMOUNT_KEYWORDS)
+            date = receipt_date_col if receipt_date_col in cols else _pay_pick_column(
+                frame, PAY_DATE_CANDIDATES, PAY_DATE_KEYWORDS)
+            if not claim:
+                receipt_issues.append(f"{label}: مفيش عمود رقم مطالبة — الجدول اتخطى.")
+                continue
+            receipt_rows.extend(_pay_receipts_from_frame(frame, claim, amount, date, label, dayfirst))
+
+    if not receipt_rows and not image_items:
+        st.error("مقدرتش ألاقي أي وصل في الملفات اللي رفعتها.")
+        for issue in receipt_issues:
+            st.warning(issue)
+        return
+
+    st.caption(
+        f"🧾 {len(receipt_rows):,} وصل مقروء من ملفات · {len(image_items):,} صورة وصل "
+        f"هتتقرأ بالـOCR · {len(tabular_tables):,} جدول"
+        + (f" · {len(receipt_issues):,} ملاحظة" if receipt_issues else "")
+    )
+
+    signature = (
+        uploaded_file_hash(sheet_file),
+        tuple(sorted(uploaded_file_hash(f) or "" for f in receipts_files)),
+        sheet_name, int(sheet_header), claim_col, amount_col, date_col,
+        receipt_claim_col, receipt_amount_col, receipt_date_col,
+        float(tol_amount), int(tol_days), bool(dayfirst), engine, tesseract_cmd,
+    )
+
+    if st.button("🔍 راجع السدادات", type="primary", use_container_width=True, key="pay_review_run"):
+        with st.spinner("جارٍ قراءة الوصولات والمراجعة صف صف..."):
+            rows = list(receipt_rows)
+            issues = list(receipt_issues)
+            progress = st.progress(0.0) if image_items else None
+            for position, (entry_name, payload) in enumerate(image_items, start=1):
+                row, issue = _pay_receipt_from_image(
+                    entry_name, payload, dayfirst=bool(dayfirst),
+                    engine=engine, tesseract_cmd=tesseract_cmd,
+                )
+                if row.get("claim_key"):
+                    rows.append(row)
+                if issue:
+                    issues.append(issue)
+                if progress is not None:
+                    progress.progress(position / len(image_items))
+
+            index, loose_index = _pay_build_index(rows)
+            notes, receipt_dates, statuses = _pay_review_sheet(
+                sheet_df, claim_col, amount_col, date_col, index, loose_index,
+                tol_amount=float(tol_amount), tol_days=int(tol_days), dayfirst=bool(dayfirst),
+            )
+            out_df = sheet_df.copy()
+            for column in (PAY_NOTES_COL, PAY_RECEIPT_DATE_COL):
+                if column in out_df.columns:
+                    out_df = out_df.drop(columns=[column])
+            out_df[PAY_NOTES_COL] = notes
+            out_df[PAY_RECEIPT_DATE_COL] = receipt_dates
+            excel_bytes = _pay_excel_bytes(out_df, PAY_NOTES_COL, PAY_RECEIPT_DATE_COL, statuses)
+        st.session_state[PAY_REVIEW_RESULT_KEY] = {
+            "signature": signature, "rows": len(out_df), "statuses": statuses,
+            "excel": excel_bytes, "source_name": sheet_file.name, "issues": issues,
+            "preview": out_df, "receipt_count": len(rows), "claim_count": len(index),
+            "engine": engine,
+        }
+
+    result = st.session_state.get(PAY_REVIEW_RESULT_KEY)
+    if not result:
+        return
+    if result["signature"] != signature:
+        st.info("غيّرت الملفات أو الإعدادات — اضغط «راجع السدادات» عشان تتحدّث النتيجة.")
+        return
+
+    statuses = result["statuses"]
+    ok_count = statuses.count("ok")
+    ok_date = statuses.count("ok_date")
+    mismatch = statuses.count("mismatch")
+    missing = statuses.count("missing")
+    no_claim = statuses.count("no_claim")
+    summary = statuses.count("summary")
+    st.success(
+        f"✅ اتراجعوا {result['rows']:,} صف — إيصال صحيح: {ok_count:,} · "
+        f"صحيح بملاحظة تاريخ: {ok_date:,} · مبلغ غلط: {mismatch:,} · مفيش وصل: {missing:,}"
+        + (f" · من غير رقم مطالبة: {no_claim:,}" if no_claim else "")
+        + (f" · {summary:,} صف إجماليات اتساب فاضي" if summary else "")
+    )
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("إيصال صحيح", f"{ok_count:,}")
+    k2.metric("صحيح + ملاحظة", f"{ok_date:,}")
+    k3.metric("مبلغ غلط", f"{mismatch:,}")
+    k4.metric("مفيش وصل", f"{missing:,}")
+
+    if result["issues"]:
+        with st.expander(f"⚠️ ملاحظات على قراءة الوصولات ({len(result['issues'])})"):
+            for issue in result["issues"]:
+                st.warning(issue)
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    base_name = re.sub(r"\.[^.]+$", "", result["source_name"])
+    st.download_button(
+        "📥 تحميل الشيت بعد المراجعة (بأعمدة الملاحظات وتاريخ الايصال)",
+        data=result["excel"],
+        file_name=f"{base_name}_مراجعة_السدادات_{stamp}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True, type="primary", key="pay_review_download",
+    )
+
+    view = st.radio(
+        "اعرض إيه؟", ["المشاكل بس", "كل الصفوف"],
+        horizontal=True, key="pay_review_view",
+    )
+    preview = result["preview"]
+    if view == "المشاكل بس":
+        mask = [status in {"mismatch", "missing", "no_claim", "ok_date"} for status in statuses]
+        preview = preview.loc[mask]
+    st.caption(f"{len(preview):,} صف معروض من {result['rows']:,}")
+    st.dataframe(preview, use_container_width=True, hide_index=True)
+
+
 PAGES = {
     "🎯 تصنيف المكالمات": page_classification,
     "📚 الوعود": page_promises,
@@ -16359,6 +17420,7 @@ PAGES = {
     "📊 تحليل نشاط المحصّلين": page_dashboard,
     "🏆 أداء المحصّلين": page_collectors_performance,
     "🖥️ داش بورد": page_dash_board,
+    "🔍 مراجعة السدادات": page_payments_review,
 }
 
 DEFAULT_PAGE = next(iter(PAGES))

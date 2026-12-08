@@ -16807,6 +16807,8 @@ def _pay_pick_date_from_text(text):
     if not text or not text.strip():
         return None, "مفيش نص مقروء"
     clean = text.replace("\u200f", " ").replace("\u200e", " ")
+    # بعض محركات الـOCR بتلزق الوقت في التاريخ (13:47:3101-12-2026) — نفصلهم
+    clean = re.sub(r"(?<=\d{2}:\d{2}:\d{2})(?=\d)", " ", clean)
     loose = clean.translate(_PAY_OCR_LOOKALIKE)      # O->0 و l->1 (نفس الطول)
     found, seen = [], set()
     for source in (clean, loose):

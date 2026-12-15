@@ -287,9 +287,16 @@ CASE_PAYMENT_INDICATING_STATES = [
     "جدولة مقفلة",
     "جدولة مقفلة بخصم",
     "سدد كامل المديونية بخصم",
+    "مسدد مسبقا",
 ]
 # حالات قاعدة Payment = 0 (لازم يكون في Payment)
-CASE_PAYMENT_MUST_BE_POSITIVE = ["جدولة", "سدد كامل المديونية"]
+CASE_PAYMENT_MUST_BE_POSITIVE = [
+    "جدولة",
+    "سدد كامل المديونية",
+    "جدولة مقفلة بخصم",
+    "سدد كامل المديونية بخصم",
+    "مسدد مسبقا",
+]
 # عمود أصل المديونية — لو = 0 مع Net Amount = 0 مش بنعتبرها خطأ
 CASE_ORIGINAL_DEBT_CANDIDATES = [
     "أصل المديونية", "اصل المديونية", "Original Amount", "original amount",
@@ -9072,6 +9079,9 @@ def _match_case_payment_state(value):
     key = _state_key(value)
     if not key:
         return None
+    # مسدد مسبقا (بعد التطبيع: مسددمسبقا) — بنقبل كمان "سدد مسبقا" و"سداد مسبق"
+    if ("سدد" in key or "سداد" in key) and "مسبق" in key:
+        return "مسدد مسبقا"
     # الأخص أولاً
     if "جدوله" in key and ("مقفل" in key or "مغلق" in key) and "خصم" in key:
         return "جدولة مقفلة بخصم"
@@ -9090,7 +9100,8 @@ def _detect_case_errors_for_row(sub_state, payment_amt, net_amt, original_amt=No
     """كشف أخطاء الحالات حسب القواعد المتفق عليها.
 
     قواعد Payment:
-      1) Sub State ∈ {جدولة، سدد كامل المديونية} و Payment = 0 → خطأ
+      1) Sub State ∈ {جدولة، سدد كامل المديونية، جدولة مقفلة بخصم،
+         سدد كامل المديونية بخصم، مسدد مسبقا} و Payment = 0 → خطأ
       2) Sub State ∉ حالات السداد و Payment > 0 → خطأ
          (Payment = 0 أو Net Amount = 0 مع حالة غير سداد → مش خطأ)
 
@@ -9110,7 +9121,7 @@ def _detect_case_errors_for_row(sub_state, payment_amt, net_amt, original_amt=No
     is_payment_state = matched is not None
 
     # —— قواعد Payment ——
-    # 1) جدولة / سدد كامل المديونية + Payment = 0 → خطأ
+    # 1) جدولة / سدد كامل / جدولة مقفلة بخصم / سدد كامل بخصم / مسدد مسبقا + Payment = 0 → خطأ
     if matched in CASE_PAYMENT_MUST_BE_POSITIVE and payment_amt == 0:
         errors.append((
             "Payment صفر مع حالة سداد",

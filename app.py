@@ -281,20 +281,15 @@ PAYMENT_CLIENT_CANDIDATES = [
     "Customer Account number", "Customer Account Number",
 ]
 # حالات تدل على سداد / جدولة (بتستبعد من فلاتر "غير السداد")
-CASE_PREPAID_STATE = "مسدد مسبقًا"  # العميل سدد قبل الإسناد — لازم المحصل ياخد الإيصال ويحدّث Payment
 CASE_PAYMENT_INDICATING_STATES = [
     "جدولة",
     "سدد كامل المديونية",
     "جدولة مقفلة",
     "جدولة مقفلة بخصم",
     "سدد كامل المديونية بخصم",
-    CASE_PREPAID_STATE,
 ]
 # حالات قاعدة Payment = 0 (لازم يكون في Payment)
-CASE_PAYMENT_MUST_BE_POSITIVE = [
-    "جدولة", "سدد كامل المديونية", "جدولة مقفلة بخصم", "سدد كامل المديونية بخصم",
-]
-CASE_PREPAID_RULE = "مسدد مسبقًا بدون تحديث Payment"
+CASE_PAYMENT_MUST_BE_POSITIVE = ["جدولة", "سدد كامل المديونية"]
 # عمود أصل المديونية — لو = 0 مع Net Amount = 0 مش بنعتبرها خطأ
 CASE_ORIGINAL_DEBT_CANDIDATES = [
     "أصل المديونية", "اصل المديونية", "Original Amount", "original amount",
@@ -9078,8 +9073,6 @@ def _match_case_payment_state(value):
     if not key:
         return None
     # الأخص أولاً
-    if "مسبق" in key and ("سدد" in key or "سداد" in key):
-        return CASE_PREPAID_STATE
     if "جدوله" in key and ("مقفل" in key or "مغلق" in key) and "خصم" in key:
         return "جدولة مقفلة بخصم"
     if "جدوله" in key and ("مقفل" in key or "مغلق" in key):
@@ -9097,10 +9090,7 @@ def _detect_case_errors_for_row(sub_state, payment_amt, net_amt, original_amt=No
     """كشف أخطاء الحالات حسب القواعد المتفق عليها.
 
     قواعد Payment:
-      1) Sub State ∈ {جدولة، سدد كامل المديونية، جدولة مقفلة بخصم، سدد كامل المديونية بخصم}
-         و Payment = 0 → خطأ
-      1-ب) Sub State = مسدد مسبقًا و Payment = 0 → خطأ (العميل سدد قبل الإسناد والمحصل
-         ما أخدش الإيصال ولا حدّث Payment)
+      1) Sub State ∈ {جدولة، سدد كامل المديونية} و Payment = 0 → خطأ
       2) Sub State ∉ حالات السداد و Payment > 0 → خطأ
          (Payment = 0 أو Net Amount = 0 مع حالة غير سداد → مش خطأ)
 
@@ -9121,13 +9111,7 @@ def _detect_case_errors_for_row(sub_state, payment_amt, net_amt, original_amt=No
 
     # —— قواعد Payment ——
     # 1) جدولة / سدد كامل المديونية + Payment = 0 → خطأ
-    if matched == CASE_PREPAID_STATE and payment_amt == 0:
-        # مسدد مسبقًا = العميل سدد قبل الإسناد والمحصل ما أخدش الإيصال ولا عدّل Payment → خطأ (Payment يفضل صفر)
-        errors.append((
-            CASE_PREPAID_RULE,
-            f"الحالة «{matched}» (العميل سدد قبل الإسناد) لكن Payment = 0 — لم يتم أخذ الإيصال ولا تعديل Payment",
-        ))
-    elif matched in CASE_PAYMENT_MUST_BE_POSITIVE and payment_amt == 0:
+    if matched in CASE_PAYMENT_MUST_BE_POSITIVE and payment_amt == 0:
         errors.append((
             "Payment صفر مع حالة سداد",
             f"الحالة «{matched}» تدل على سداد لكن Payment = 0",
@@ -9271,7 +9255,6 @@ CASE_ERROR_RULE_COLORS = {
     "متبقي مع جدولة مقفلة": OPS_CATEGORICAL[4],
     "Net Amount صفر مع جدولة مقفلة بخصم": OPS_CATEGORICAL[5],
     "Net Amount صفر مع سداد بخصم": OPS_CATEGORICAL[6],
-    CASE_PREPAID_RULE: OPS_CATEGORICAL[7 % len(OPS_CATEGORICAL)],
 }
 
 
@@ -13237,367 +13220,15 @@ def _render_rotation_results(result):
         )
 
 
-# ==========================================================
-# 🔍 متابعة التدوير — مطابقة ملف التدوير مع محفظة حديثة
-#    (نفس فكرة متابعة الإهمال: تاريخ آخر متابعة → تم التغطية / لم يتم التغطية)
-#    + مقارنة الحالة الفرعية (Sub State) قبل وبعد التدوير
-# ==========================================================
-ROTATION_FOLLOWUP_RESULT_KEY = "rotation_followup_result"
-ROTATION_FOLLOWUP_AGENT_FILTER_KEY = "rotation_followup_selected_agent"
-ROTATION_MODE_KEY = "rotation_mode"  # 'rotate' | 'followup'
-ROTATION_FU_LAST_COL = "تاريخ اخر متابعة"
-ROTATION_FU_BEFORE_COL = "الحالة_الفرعية_قبل_التدوير"
-ROTATION_FU_AFTER_COL = "الحالة_الفرعية_بعد_التدوير"
-ROTATION_FU_CHANGE_COL = "تغيّر_الحالة"
-ROTATION_FU_TRANSITION_COL = "انتقال_الحالة"
-ROTATION_FU_NOT_FOUND = "غير موجود في المحفظة الحديثة"
-
-
-def _read_rotation_report(uploaded):
-    """يقرا ملف التدوير ويرجّع المطالبات المدوّرة بس (من تقرير التدوير أو من المحفظة بعد التدوير)."""
-    data = uploaded.getvalue()
-    if uploaded.name.lower().endswith(".csv"):
-        frames = {"CSV": pd.read_csv(io.BytesIO(data))}
-    else:
-        frames = pd.read_excel(io.BytesIO(data), sheet_name=None)
-    only_rotated = "المطالبات_المدوّرة_فقط"
-    full = "المحفظة_بعد_التدوير"
-    if only_rotated in frames:
-        sheet, df = only_rotated, frames[only_rotated]
-    elif full in frames:
-        sheet, df = full, frames[full]
-    else:
-        sheet = next(iter(frames))
-        df = frames[sheet]
-    df = df.copy()
-    if ROTATION_FLAG_COL in df.columns:
-        df = df[df[ROTATION_FLAG_COL].astype(str).str.strip() == "نعم"]
-    return df.reset_index(drop=True), sheet
-
-
-def _norm_state_text(val):
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return ""
-    txt = str(val).strip()
-    return "" if txt.lower() in {"nan", "none", "nat"} else txt
-
-
-def _rotation_followup_summary(df, sales_col, client_col):
-    """ملخص كل محصل: كام عميل/مطالبة اتدوّر عليه، اتغطى منهم قد إيه، وكام حالة اتغيّرت."""
-    rows = []
-    for name, g in df.groupby(sales_col, sort=False):
-        covered_mask = g["الملاحظات"] == "تم التغطية"
-        ck = g[client_col].astype(str).str.strip() if client_col else pd.Series(range(len(g)), index=g.index).astype(str)
-        clients_total = int(ck.nunique())
-        clients_cov = int(ck[covered_mask].nunique())  # عميل متغطّي لو أي مطالبة له اتتابعت
-        n = len(g)
-        cov = int(covered_mask.sum())
-        rows.append({
-            "المحصّل": str(name),
-            "عدد العملاء المدوَّرين": clients_total,
-            "عملاء تمت تغطيتهم": clients_cov,
-            "عملاء لم تتم تغطيتهم": clients_total - clients_cov,
-            "نسبة تغطية العملاء %": round(clients_cov / clients_total * 100, 1) if clients_total else 0.0,
-            "عدد المطالبات": n,
-            "مطالبات تمت تغطيتها": cov,
-            "مطالبات لم تتم تغطيتها": n - cov,
-            "نسبة تغطية المطالبات %": round(cov / n * 100, 1) if n else 0.0,
-            "حالات تغيّرت": int((g[ROTATION_FU_CHANGE_COL] == "تغيّرت").sum()),
-            "حالات لم تتغيّر": int((g[ROTATION_FU_CHANGE_COL] == "لم تتغيّر").sum()),
-            ROTATION_FU_NOT_FOUND: int((g[ROTATION_FU_CHANGE_COL] == ROTATION_FU_NOT_FOUND).sum()),
-        })
-    out = pd.DataFrame(rows)
-    return out.sort_values("نسبة تغطية العملاء %", ascending=False).reset_index(drop=True) if len(out) else out
-
-
-def _run_rotation_followup(report_file, portfolio_file, days_limit=8):
-    try:
-        _init_promises_today()
-        rot_df, sheet = _read_rotation_report(report_file)
-        df_new = read_uploaded_dataframe(portfolio_file)
-        if len(df_new) > 0:  # نفس نمط باقي التطبيق: أول صف بعد العناوين بيتشال
-            df_new = df_new.iloc[1:].reset_index(drop=True)
-
-        if rot_df.empty:
-            st.error("ملف التدوير مفيهوش مطالبات مدوّرة (عمود تم_التدوير = نعم).")
-            return
-
-        account_candidates = ACCOUNT_NUMBER_CANDIDATES + CLAIM_CANDIDATES + ID_CANDIDATES
-        acc_new = find_column(df_new, account_candidates)
-        acc_rot = find_column(rot_df, account_candidates)
-        last_new = find_column(df_new, NEGLECT_LAST_DATE_CANDIDATES)
-        sub_new = find_column(df_new, PROMISE_SUB_STATE_CANDIDATES)
-        sub_rot = find_column(rot_df, PROMISE_SUB_STATE_CANDIDATES)
-        sales_col = find_column(rot_df, SALES_PERSON_CANDIDATES)
-        client_col = find_column(rot_df, WALLET_CUSTOMER_ID_CANDIDATES) or find_column(rot_df, ID_CANDIDATES)
-
-        if not acc_new or not acc_rot:
-            st.error(
-                "تعذر العثور على عمود Account Number (رقم المطالبة) للمطابقة.\n\n"
-                f"أعمدة المحفظة الحديثة: {', '.join(map(str, df_new.columns))}\n\n"
-                f"أعمدة ملف التدوير: {', '.join(map(str, rot_df.columns))}"
-            )
-            return
-        if not last_new:
-            st.error(
-                "تعذر العثور على عمود Follow up Last Date في المحفظة الحديثة.\n\n"
-                f"الأعمدة الموجودة: {', '.join(map(str, df_new.columns))}"
-            )
-            return
-        if not sales_col:
-            st.error("تعذر العثور على عمود المحصّل في ملف التدوير.")
-            return
-
-        work_new = pd.DataFrame({
-            "_key": df_new[acc_new].map(_normalize_match_id),
-            "_last": [parse_date_cell(v) for v in df_new[last_new]],
-            "_sub": df_new[sub_new].map(_norm_state_text) if sub_new else "",
-        })
-        work_new = work_new[work_new["_key"] != ""]
-        # لو المطالبة اتكررت في المحفظة: ناخد الصف اللي له أحدث تاريخ متابعة
-        work_new["_ord"] = pd.to_datetime(work_new["_last"], errors="coerce")
-        latest = work_new.sort_values("_ord", na_position="first").drop_duplicates("_key", keep="last").set_index("_key")
-
-        result = rot_df.copy()
-        keys = result[acc_rot].map(_normalize_match_id)
-        found = keys.isin(latest.index)
-        last_vals = keys.map(latest["_last"])
-        after_vals = keys.map(latest["_sub"]) if sub_new else pd.Series("", index=result.index)
-
-        target_date = st.session_state.get(TODAY_KEY, datetime.now().date())
-
-        def _days_since(d):
-            if d is None or (isinstance(d, float) and pd.isna(d)):
-                return None
-            d = d if hasattr(d, "year") else parse_date_cell(d)
-            try:
-                return (target_date - d).days if d is not None else None
-            except Exception:
-                return None
-
-        days = last_vals.apply(_days_since)
-        result[ROTATION_FU_LAST_COL] = last_vals.apply(
-            lambda d: d.strftime("%Y-%m-%d") if d is not None and pd.notna(d) and hasattr(d, "strftime") else ""
-        )
-        result["فرق_الأيام"] = days
-        result["الملاحظات"] = days.apply(
-            lambda x: "تم التغطية" if x is not None and pd.notna(x) and int(x) < int(days_limit) else "لم يتم التغطية"
-        )
-
-        before_vals = result[sub_rot].map(_norm_state_text) if sub_rot else pd.Series("", index=result.index)
-        after_vals = after_vals.fillna("").map(_norm_state_text)
-        result[ROTATION_FU_BEFORE_COL] = before_vals
-        result[ROTATION_FU_AFTER_COL] = after_vals.where(found, "")
-
-        def _change(i):
-            if not found.iloc[i]:
-                return ROTATION_FU_NOT_FOUND
-            b, a = before_vals.iloc[i].casefold(), after_vals.iloc[i].casefold()
-            return "لم تتغيّر" if b == a else "تغيّرت"
-
-        result[ROTATION_FU_CHANGE_COL] = [_change(i) for i in range(len(result))]
-        result[ROTATION_FU_TRANSITION_COL] = [
-            f"{b or '—'} ← {a or '—'}" if f else ROTATION_FU_NOT_FOUND
-            for b, a, f in zip(result[ROTATION_FU_BEFORE_COL], result[ROTATION_FU_AFTER_COL], found)
-        ]
-
-        st.session_state[ROTATION_FOLLOWUP_RESULT_KEY] = {
-            "df": result,
-            "meta": {
-                "sheet": sheet, "acc_new": acc_new, "acc_rot": acc_rot, "last_new": last_new,
-                "sub_new": sub_new, "sub_rot": sub_rot, "sales_col": sales_col, "client_col": client_col,
-                "matched": int(found.sum()), "total": len(result), "target_date": target_date,
-                "days_limit": int(days_limit),
-            },
-        }
-        st.rerun()
-    except Exception as e:
-        st.error(f"خطأ في معالجة الملفات: {e}")
-
-
-def _show_rotation_followup_results(df, meta):
-    st.subheader("📊 نتائج متابعة التدوير")
-    sales_col = meta.get("sales_col")
-    client_col = meta.get("client_col")
-
-    df, _picked = render_agents_multiselect(df, sales_col, "rotation_followup_filter")
-    render_neglect_filter_notice(
-        filter_key=ROTATION_FOLLOWUP_AGENT_FILTER_KEY,
-        clear_key="clear_rotation_followup_agent_filter",
-    )
-    df = get_neglect_view(df, sales_col, filter_key=ROTATION_FOLLOWUP_AGENT_FILTER_KEY)
-
-    summary = _rotation_followup_summary(df, sales_col, client_col)
-    total_clients = int(summary["عدد العملاء المدوَّرين"].sum()) if len(summary) else 0
-    cov_clients = int(summary["عملاء تمت تغطيتهم"].sum()) if len(summary) else 0
-    changed = int((df[ROTATION_FU_CHANGE_COL] == "تغيّرت").sum())
-    cards = [
-        ("🔄<br>عملاء مدوَّرون", total_clients, {"valueformat": ",d"}, THEME["text"]),
-        ("✅<br>عملاء تمت تغطيتهم", cov_clients, {"valueformat": ",d"}, OPS_POSITIVE),
-        ("❌<br>عملاء لم تتم تغطيتهم", total_clients - cov_clients, {"valueformat": ",d"}, OPS_NEGATIVE),
-        ("📈<br>نسبة تغطية العملاء", (cov_clients / total_clients * 100) if total_clients else 0,
-         {"valueformat": ".1f", "suffix": "%"}, OPS_MID),
-        ("🏷️<br>حالات تغيّرت", changed, {"valueformat": ",d"}, OPS_LIGHT),
-    ]
-    render_neglect_kpi_dashboard(cards, chart_key="rotation_followup_kpi")
-    st.caption(
-        f"المطابقة على: ملف التدوير[{meta.get('acc_rot')}] ↔ المحفظة[{meta.get('acc_new')}] · "
-        f"مصدر التاريخ: {meta.get('last_new')} · تم التغطية = آخر متابعة من أقل من {meta.get('days_limit', 8)} أيام "
-        f"(تاريخ اليوم: {meta.get('target_date')}) · العميل يعتبر متغطّي لو أي مطالبة له اتتابعت · "
-        f"مطالبات اتطابقت: {meta.get('matched', 0):,} من {meta.get('total', 0):,}"
-        + ("" if meta.get("sub_new") else " · ⚠️ مفيش عمود Sub State في المحفظة الحديثة")
-    )
-
-    if len(summary):
-        st.markdown("#### 👥 متابعة كل محصّل على العملاء اللي اتدوّروا له")
-        st.dataframe(summary, use_container_width=True, hide_index=True)
-
-        left, right = st.columns(2)
-        with left:
-            type_counts = df["الملاحظات"].value_counts().rename_axis("الحالة").reset_index(name="العدد")
-            fig = px.pie(
-                type_counts, values="العدد", names="الحالة", hole=0.55, color="الحالة",
-                color_discrete_map={"تم التغطية": OPS_POSITIVE, "لم يتم التغطية": OPS_NEGATIVE},
-                template=PLOTLY_TEMPLATE,
-            )
-            _apply_ops_chart_style(fig, "توزيع التغطية (مطالبات)", height=430, margin=dict(t=70, b=50, l=30, r=30))
-            fig.update_traces(
-                texttemplate="%{label}<br>%{value:,.0f} (%{percent:.1%})", textinfo="text",
-                textfont=dict(size=14, color=THEME["text"]),
-            )
-            with st.container(border=True):
-                _enhance_chart_bold(fig)
-                fig.update_traces(textposition="outside", automargin=True)
-                fig.update_layout(margin=dict(t=80, b=60, l=70, r=70))
-                st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CONFIG, key="rotation_followup_pie")
-        with right:
-            agent_type = df.groupby([sales_col, "الملاحظات"]).size().reset_index(name="العدد")
-            order = (agent_type.groupby(sales_col)["العدد"].sum().sort_values(ascending=False).head(15).index.tolist())
-            agent_type = agent_type[agent_type[sales_col].isin(order)]
-            fig = px.bar(
-                agent_type, x="العدد", y=sales_col, color="الملاحظات", barmode="group", orientation="h",
-                text="العدد", template=PLOTLY_TEMPLATE,
-                color_discrete_map={"تم التغطية": OPS_POSITIVE, "لم يتم التغطية": OPS_NEGATIVE},
-                category_orders={sales_col: list(reversed(order))},
-            )
-            _apply_ops_chart_style(
-                fig, "التغطية حسب المحصّل — اضغط للاختيار", height=430, xaxis_title="عدد المطالبات",
-                margin=dict(t=70, b=70, l=160, r=50),
-            )
-            fig.update_traces(
-                texttemplate="%{x:,.0f}", textposition="outside", cliponaxis=False,
-                customdata=agent_type[sales_col],
-                hovertemplate="<b>%{y}</b><br>%{fullData.name}: %{x:,.0f}<extra></extra>",
-            )
-            _enhance_chart_bold(fig)
-            _pad_hbar_range(fig, agent_type["العدد"].max())
-            with st.container(border=True):
-                render_selectable_chart(
-                    fig, "rotation_followup_by_agent",
-                    filter_key=ROTATION_FOLLOWUP_AGENT_FILTER_KEY, enhance=False,
-                )
-
-    # ---- تغيّر الحالة الفرعية قبل/بعد التدوير ----
-    st.markdown("#### 🏷️ تغيّر الحالة الفرعية (Sub State): قبل التدوير ← بعد التدوير")
-    chg = df[ROTATION_FU_CHANGE_COL].value_counts().rename_axis("التغيّر").reset_index(name="العدد")
-    st.dataframe(chg, use_container_width=True, hide_index=True)
-    trans = (
-        df[df[ROTATION_FU_CHANGE_COL] != ROTATION_FU_NOT_FOUND]
-        .groupby([ROTATION_FU_BEFORE_COL, ROTATION_FU_AFTER_COL]).size()
-        .reset_index(name="العدد").sort_values("العدد", ascending=False)
-    )
-    trans.insert(2, ROTATION_FU_CHANGE_COL, np.where(
-        trans[ROTATION_FU_BEFORE_COL].str.casefold() == trans[ROTATION_FU_AFTER_COL].str.casefold(),
-        "لم تتغيّر", "تغيّرت"))
-    if len(trans):
-        st.dataframe(trans, use_container_width=True, hide_index=True)
-    by_agent_state = (
-        df.groupby([sales_col, ROTATION_FU_CHANGE_COL]).size().unstack(fill_value=0).reset_index()
-        if sales_col in df.columns else pd.DataFrame()
-    )
-
-    preferred = [c for c in [
-        "الملاحظات", ROTATION_FU_LAST_COL, "فرق_الأيام", sales_col, ROTATION_PREV_COL,
-        ROTATION_FU_BEFORE_COL, ROTATION_FU_AFTER_COL, ROTATION_FU_CHANGE_COL, meta.get("acc_rot"),
-    ] if c and c in df.columns]
-    ordered = preferred + [c for c in df.columns if c not in preferred and c != ROTATION_FU_TRANSITION_COL]
-    st.subheader("📋 تفاصيل متابعة التدوير")
-    st.dataframe(df[ordered], use_container_width=True, hide_index=True)
-
-    out_excel = io.BytesIO()
-    with pd.ExcelWriter(out_excel, engine="openpyxl") as writer:
-        df[ordered].to_excel(writer, index=False, sheet_name="متابعة التدوير")
-        summary.to_excel(writer, index=False, sheet_name="ملخص المحصلين")
-        trans.to_excel(writer, index=False, sheet_name="انتقال الحالات")
-        if len(by_agent_state):
-            by_agent_state.to_excel(writer, index=False, sheet_name="تغيّر الحالات لكل محصل")
-    st.download_button(
-        "⬇️ تحميل تقرير متابعة التدوير (Excel)",
-        data=out_excel.getvalue(),
-        file_name=f"متابعة_التدوير_{datetime.now():%Y-%m-%d}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True, type="primary", key="rot_followup_dl",
-    )
-
-
-def _render_rotation_followup():
-    _init_promises_today()
-    st.info("💡 ارفع ملف التدوير (تقرير التدوير أو المحفظة بعد التدوير) ومحفظة حديثة: هنجيب تاريخ آخر متابعة "
-            "لكل مطالبة ونحدد تم التغطية / لم يتم التغطية، ونقارن الحالة الفرعية قبل وبعد التدوير.")
-    c1, c2 = st.columns(2)
-    with c1:
-        report_file = st.file_uploader(
-            "📂 ارفع ملف التدوير", type=["xlsx", "xls", "csv"], key="rot_fu_report_up",
-            on_change=sync_file_cache,
-            args=("rot_fu_report_up", "rotation_followup_report", [ROTATION_FOLLOWUP_RESULT_KEY]),
-        )
-    with c2:
-        portfolio_file = st.file_uploader(
-            "📂 ارفع المحفظة الحديثة", type=["xlsx", "xls", "csv"], key="rot_fu_portfolio_up",
-            on_change=sync_file_cache,
-            args=("rot_fu_portfolio_up", "rotation_followup_portfolio", [ROTATION_FOLLOWUP_RESULT_KEY]),
-        )
-    days_limit = st.number_input(
-        "عدد الأيام: آخر متابعة أقل من كام يوم = تم التغطية", min_value=1, max_value=60, value=8, step=1,
-        key="rot_fu_days",
-    )
-    if report_file and portfolio_file:
-        if st.button("🚀 بدء متابعة التدوير", use_container_width=True, type="primary", key="rot_fu_run"):
-            _run_rotation_followup(report_file, portfolio_file, days_limit)
-    cached = st.session_state.get(ROTATION_FOLLOWUP_RESULT_KEY)
-    if cached:
-        _show_rotation_followup_results(cached["df"], cached.get("meta") or {})
-
-
 def page_rotation():
-    """تويب التدوير: التدوير نفسه + متابعة التدوير."""
+    """تدوير العملاء بين المحصلين: كل محصل ياخد عملاء ما كانوش عنده، وكل عميل عند محصل واحد."""
     page_header(
         "ROTATION",
         "🔄 التدوير",
         "تدوير العملاء على المحصلين: كل محصل ياخد عملاء عمرهم ما كانوا عنده، وكل عميل عند محصل واحد بس، "
-        "ومتابعة التدوير بعد ما المحصلين يشتغلوا على العملاء",
+        "مع مساواة العملاء والحسابات والمبالغ والحالات",
     )
-    st.session_state.setdefault(ROTATION_MODE_KEY, "rotate")
-    m1, m2 = st.columns(2)
-    with m1:
-        if st.button("🔄 التدوير", use_container_width=True, key="rot_mode_rotate",
-                     type="primary" if st.session_state[ROTATION_MODE_KEY] == "rotate" else "secondary"):
-            st.session_state[ROTATION_MODE_KEY] = "rotate"
-            st.rerun()
-    with m2:
-        if st.button("🔍 متابعة التدوير", use_container_width=True, key="rot_mode_followup",
-                     type="primary" if st.session_state[ROTATION_MODE_KEY] == "followup" else "secondary"):
-            st.session_state[ROTATION_MODE_KEY] = "followup"
-            st.rerun()
-    st.divider()
-    if st.session_state[ROTATION_MODE_KEY] == "followup":
-        _render_rotation_followup()
-    else:
-        _rotation_main()
 
-
-def _rotation_main():
-    """تدوير العملاء بين المحصلين: كل محصل ياخد عملاء ما كانوش عنده، وكل عميل عند محصل واحد."""
     st.subheader("1️⃣ رفع المحفظة")
     uploaded = st.file_uploader(
         "📂 ارفع ملف المحفظة (فيها كل المحصلين والعملاء) — Excel أو CSV",

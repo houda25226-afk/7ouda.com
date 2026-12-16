@@ -181,6 +181,9 @@ NEGLECT_SUB_STATES_DEFAULT = [
 ]
 
 NEGLECT_LAST_DATE_CANDIDATES = ["Follow up Last Date", "follow up last date", "Followup Last Date", "FollowUpLastDate", "Last Follow Up", "Last Follow-up", "تاريخ آخر متابعة", "تاريخ اخر متابعة", "آخر متابعة"]
+# متابعة الإهمال: تحديث Salesperson من المحفظة + عمود المحصل القديم
+NEGLECT_SALESPERSON_PREFERRED = ["Salesperson", "salesperson", "SalesPerson", "Sales Person", "sales person"]
+NEGLECT_OLD_COLLECTOR_COL = "المحصل القديم"
 NEGLECT_RESULT_KEY = "neglect_result"
 APP_DATA_CACHE_KEY = "app_uploaded_data_cache"
 DASHBOARD_SOURCE_HASH_KEY = "dashboard_source_hash"
@@ -5646,6 +5649,17 @@ def _normalize_match_id(val):
     return text.strip()
 
 
+def _neglect_clean_name(v):
+    """اسم المحصّل كنص نضيف (الفاضي / nan / None → نص فاضي)."""
+    try:
+        if v is None or pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    t = str(v).strip()
+    return "" if t.lower() in {"nan", "none", "nat"} else t
+
+
 def _run_neglect_followup_pipeline(new_file, old_file):
     """متابعة الإهمال — XLOOKUP على Account Number:
 
@@ -5656,6 +5670,10 @@ def _run_neglect_followup_pipeline(new_file, old_file):
        - باقي أعمدة الشيت (بما فيها أي Follow up Last Date قديم) تفضل زي ما هي
     3) فرق الأيام = تاريخ اليوم − تاريخ اخر متابعة
     4) أقل من 8 أيام = تم التغطية، غير كده = لم يتم التغطية
+    5) Salesperson: بنجيبه من المحفظة الحديثة بنفس الـ XLOOKUP (لو الحالة مكررة
+       في المحفظة بناخد المحصّل اللي على أحدث تاريخ متابعة)، وبنحط المحصّل
+       اللي كان في تقرير الإهمال القديم في عمود «المحصل القديم».
+       الحالات اللي مش موجودة في المحفظة بيفضل فيها المحصّل القديم زي ما هو.
     """
     TARGET_LAST_COL = "تاريخ اخر متابعة"
     try:
@@ -5678,6 +5696,15 @@ def _run_neglect_followup_pipeline(new_file, old_file):
         acc_col_old = find_column(df_old, account_candidates)
         # المصدر من المحفظة الحديثة فقط: Follow up Last Date
         last_date_new = find_column(df_new, NEGLECT_LAST_DATE_CANDIDATES)
+        # عمود Salesperson: الاسم الصريح الأول، وبعده باقي أسماء المحصّل
+        sales_col_new = (
+            find_column(df_new, NEGLECT_SALESPERSON_PREFERRED)
+            or find_column(df_new, SALES_PERSON_CANDIDATES)
+        )
+        sales_col_old = (
+            find_column(df_old, NEGLECT_SALESPERSON_PREFERRED)
+            or find_column(df_old, SALES_PERSON_CANDIDATES)
+        )
 
         if not acc_col_new or not acc_col_old:
             st.error(
@@ -5696,6 +5723,11 @@ def _run_neglect_followup_pipeline(new_file, old_file):
         work_new = pd.DataFrame({
             "_key": df_new[acc_col_new].map(_normalize_match_id),
             "_last": [parse_date_cell(v) for v in df_new[last_date_new]],
+            "_sales": (
+                df_new[sales_col_new].map(_neglect_clean_name)
+                if sales_col_new
+                else ""
+            ),
         })
         work_new = work_new[work_new["_key"] != ""]
         lookup_map = (
@@ -5709,6 +5741,35 @@ def _run_neglect_followup_pipeline(new_file, old_file):
         result_df = df_old.copy()
         keys_old = result_df[acc_col_old].map(_normalize_match_id)
         looked_up = keys_old.map(lookup_map)
+
+        # ---- تحديث Salesperson من المحفظة + عمود المحصل القديم ----
+        sales_target_col = sales_col_old or sales_col_new
+        sales_updated = 0
+        sales_changed = 0
+        if sales_col_new:
+            def _ord(d):
+                try:
+                    return d.toordinal()
+                except Exception:
+                    return -1
+
+            ws = work_new[work_new["_sales"] != ""].copy()
+            ws["_ord"] = ws["_last"].map(_ord)
+            ws = ws.sort_values("_ord", kind="stable")
+            sales_map = ws.groupby("_key", sort=False)["_sales"].last().to_dict()
+
+            old_vals = (
+                result_df[sales_col_old].map(_neglect_clean_name)
+                if sales_col_old
+                else pd.Series([""] * len(result_df), index=result_df.index)
+            )
+            portfolio_vals = keys_old.map(sales_map).fillna("")
+            has_portfolio = portfolio_vals != ""
+            if sales_col_old:
+                result_df[NEGLECT_OLD_COLLECTOR_COL] = old_vals
+            result_df[sales_target_col] = portfolio_vals.where(has_portfolio, old_vals)
+            sales_updated = int(has_portfolio.sum())
+            sales_changed = int((has_portfolio & (portfolio_vals != old_vals)).sum())
 
         # عمود بالاسم الحرفي فقط — لو موجود نحدّثه، لو لأ ننشئه. من غير لمس باقي الأعمدة.
         updated_existing = TARGET_LAST_COL in result_df.columns
@@ -5756,6 +5817,14 @@ def _run_neglect_followup_pipeline(new_file, old_file):
                 "total_old": len(result_df),
                 "mapping_size": len(lookup_map),
                 "target_date": target_date,
+                "sales_col": sales_target_col,
+                "sales_col_new": sales_col_new,
+                "sales_col_old": sales_col_old,
+                "old_collector_col": (
+                    NEGLECT_OLD_COLLECTOR_COL if (sales_col_new and sales_col_old) else None
+                ),
+                "sales_updated": sales_updated,
+                "sales_changed": sales_changed,
             },
         }
         st.rerun()
@@ -5804,7 +5873,9 @@ def render_neglect_kpi_dashboard(cards, chart_key="neglect_kpi"):
 def _show_neglect_followup_results(df, meta=None):
     st.subheader("📊 نتائج متابعة الإهمال")
     meta = meta or {}
-    sales_col = find_column(df, SALES_PERSON_CANDIDATES)
+    sales_col = meta.get("sales_col")
+    if not (sales_col and sales_col in df.columns):
+        sales_col = find_column(df, SALES_PERSON_CANDIDATES)
     target_last_col = meta.get("target_last_col") or (
         find_column(df, NEGLECT_LAST_DATE_CANDIDATES) or "تاريخ اخر متابعة"
     )
@@ -5841,6 +5912,26 @@ def _show_neglect_followup_results(df, meta=None):
             f"حجم الخريطة: {meta.get('mapping_size', 0):,} · "
             f"تاريخ اليوم: {meta.get('target_date')}"
         )
+        if "sales_updated" in meta:
+            if meta.get("sales_col_new"):
+                missing = max(int(meta.get("total_old", 0)) - int(meta.get("sales_updated", 0)), 0)
+                old_note = (
+                    f" · «{meta['old_collector_col']}» = المحصّل في تقرير الإهمال القديم"
+                    if meta.get("old_collector_col")
+                    else ""
+                )
+                st.caption(
+                    f"👤 «{meta.get('sales_col')}» اتحدّث من المحفظة[{meta.get('sales_col_new')}]: "
+                    f"{int(meta.get('sales_updated', 0)):,} حالة "
+                    f"(اتغيّر المحصّل في {int(meta.get('sales_changed', 0)):,})"
+                    f"{old_note} · "
+                    f"{missing:,} حالة مش موجودة في المحفظة فاضل فيها المحصّل القديم"
+                )
+            else:
+                st.warning(
+                    "مفيش عمود Salesperson في المحفظة الحديثة، فمحصّل الحالات فضل زي ما هو "
+                    "في تقرير الإهمال القديم."
+                )
 
     if total and "الملاحظات" in df.columns:
         st.markdown("#### 📈 تحليلات التغطية")
@@ -5940,6 +6031,7 @@ def _show_neglect_followup_results(df, meta=None):
             target_last_col,
             "فرق_الأيام",
             sales_col,
+            meta.get("old_collector_col") if meta else None,
             meta.get("acc_col_old") if meta else None,
         ]
         if c and c in df.columns
